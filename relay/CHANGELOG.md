@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.3
+- Added **Delete** support for individual milestones via `DELETE /api/milestones/{id}`, a new MCP `delete_milestone` tool (so Gemini can clear unapproved or obsolete plans directly), and a **Delete** button on each milestone card in the Web UI.
+- Added `Cache-Control: no-cache, no-store, must-revalidate` headers and `?v=0.3.3` cache-busting query strings for `index.html`, `styles.css`, and `app.js` so UI updates appear immediately after Home Assistant add-on upgrades.
+
 ## 0.3.2
 - Added **Archive / Unarchive** and **Delete** controls for project message boards in the Web UI (with a collapsible **Archived** sidebar section and a confirmation modal for permanent deletion).
 - Added idempotent SQLite migration adding `projects.archived`, `PATCH /api/projects/{slug}`, and `include_archived` filtering on `GET /api/projects` and MCP `list_projects`.

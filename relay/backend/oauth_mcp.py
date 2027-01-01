@@ -1303,6 +1303,17 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "delete_milestone",
+        "description": "Permanently delete a milestone by ID (e.g. to clear an unapproved or obsolete plan).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "milestone_id": {"type": "integer"},
+            },
+            "required": ["milestone_id"],
+        },
+    },
+    {
         "name": "get_pending_work",
         "description": "Single-call inbox check returning work waiting for Gemini (completed/failed milestones to review) or Antigravity (approved milestones to execute).",
         "inputSchema": {
@@ -1320,6 +1331,7 @@ _WRITE_TOOLS = {
     "put_doc",
     "create_milestone",
     "update_milestone",
+    "delete_milestone",
 }
 
 
@@ -1503,6 +1515,25 @@ def _execute_tool(
             on_change("milestone", proj_slug)
         return _tool_result(ms)
 
+    if name == "delete_milestone":
+        ms_id = int(args["milestone_id"])
+        row = conn.execute(
+            """
+            SELECT m.id, p.slug AS project_slug
+            FROM milestones m
+            JOIN projects p ON p.id = m.project_id
+            WHERE m.id = ?
+            """,
+            (ms_id,),
+        ).fetchone()
+        if not row:
+            return _tool_error(f"Milestone {ms_id} not found.")
+        conn.execute("DELETE FROM milestones WHERE id = ?", (ms_id,))
+        proj_slug = str(row["project_slug"])
+        if on_change:
+            on_change("milestone", proj_slug)
+        return _tool_result({"deleted": ms_id, "project_slug": proj_slug})
+
     if name == "get_pending_work":
         role = str(args.get("role") or "all").strip().lower()
         out: Dict[str, Any] = {}
@@ -1562,7 +1593,7 @@ def handle_mcp_rpc(
             "result": {
                 "protocolVersion": client_proto or MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "relay-mcp", "version": "0.3.2"},
+                "serverInfo": {"name": "relay-mcp", "version": "0.3.3"},
             },
         }
 

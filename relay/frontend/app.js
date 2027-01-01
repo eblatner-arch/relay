@@ -264,6 +264,7 @@
                 <div class="ms-actions">
                   ${canApprove ? `<button class="btn ok" data-approve="${m.id}">Approve</button>` : ""}
                   ${canRequeue ? `<button class="btn" data-approve="${m.id}">Re-queue</button>` : ""}
+                  <button class="btn warn" data-delete-ms="${m.id}">Delete</button>
                 </div>
               </div>
               <div class="ms-meta">
@@ -283,6 +284,19 @@
           try {
             await api(`milestones/${btn.dataset.approve}/approve`, { method: "POST" });
             showToast("Milestone approved");
+            await loadProjects();
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+      });
+
+      container.querySelectorAll("[data-delete-ms]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          if (!confirm("Delete this milestone? This cannot be undone.")) return;
+          try {
+            await api(`milestones/${btn.dataset.deleteMs}`, { method: "DELETE" });
+            showToast("Milestone deleted");
             await loadProjects();
           } catch (err) {
             showToast(err.message);

@@ -892,5 +892,38 @@ def test_archive_unarchive_and_delete_project(client: TestClient):
     assert client.get("/api/projects").json() == []
 
 
+def test_delete_milestone_rest_and_mcp(client: TestClient):
+    creds = _get_plaintext_creds()
+    runner_headers = {"Authorization": f"Bearer {creds['runner_token']}"}
+
+    client.post("/api/projects", json={"slug": "ms-del", "name": "MS Del"})
+    m1 = client.post(
+        "/api/projects/ms-del/milestones",
+        json={"number": "1", "title": "Draft 1", "plan_markdown": "# D1"},
+    ).json()
+    m2 = client.post(
+        "/api/projects/ms-del/milestones",
+        json={"number": "2", "title": "Draft 2", "plan_markdown": "# D2"},
+    ).json()
+
+    # Delete m1 via REST
+    d1 = client.delete(f"/api/milestones/{m1['id']}")
+    assert d1.status_code == 200
+    assert d1.json() == {"deleted": m1["id"]}
+    assert client.delete(f"/api/milestones/{m1['id']}").status_code == 404
+
+    # Delete m2 via MCP
+    mcp_res = client.post(
+        "/mcp",
+        headers=runner_headers,
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "delete_milestone", "arguments": {"milestone_id": m2["id"]}}},
+    )
+    assert mcp_res.status_code == 200
+    payload = json.loads(mcp_res.json()["result"]["content"][0]["text"])
+    assert payload["deleted"] == m2["id"]
+    assert client.get("/api/projects/ms-del/milestones").json() == []
+
+
+
 
 

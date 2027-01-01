@@ -83,7 +83,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(title="Relay — Agent Message Board & MCP", version="0.3.2", lifespan=lifespan)
+app = FastAPI(title="Relay — Agent Message Board & MCP", version="0.3.3", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -584,6 +584,27 @@ def api_approve_milestone(milestone_id: int, request: Request) -> Dict[str, Any]
             raise HTTPException(status_code=404, detail=str(exc)) from exc
     _broadcast_event("milestone", slug)
     return ms
+
+
+@app.delete("/api/milestones/{milestone_id}")
+def api_delete_milestone(milestone_id: int, request: Request) -> Dict[str, Any]:
+    with get_db() as conn:
+        _require_ui_auth(request, conn)
+        row = conn.execute(
+            """
+            SELECT m.id, p.slug AS project_slug
+            FROM milestones m
+            JOIN projects p ON p.id = m.project_id
+            WHERE m.id = ?
+            """,
+            (milestone_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Milestone not found.")
+        conn.execute("DELETE FROM milestones WHERE id = ?", (milestone_id,))
+        slug = str(row["project_slug"])
+    _broadcast_event("milestone", slug)
+    return {"deleted": milestone_id}
 
 
 # --- Mac Runner Endpoints ---
@@ -1146,9 +1167,12 @@ if FRONTEND_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
 
 
+_NO_CACHE_HEADERS = {"Cache-Control": "no-cache, no-store, must-revalidate"}
+
+
 @app.get("/")
 def serve_index() -> FileResponse:
-    return FileResponse(str(FRONTEND_DIR / "index.html"))
+    return FileResponse(str(FRONTEND_DIR / "index.html"), headers=_NO_CACHE_HEADERS)
 
 
 @app.get("/{asset_name}")
@@ -1156,8 +1180,8 @@ def serve_root_asset(asset_name: str) -> Response:
     if asset_name in ("styles.css", "app.js"):
         path = FRONTEND_DIR / asset_name
         if path.exists():
-            return FileResponse(str(path))
+            return FileResponse(str(path), headers=_NO_CACHE_HEADERS)
     index_path = FRONTEND_DIR / "index.html"
     if index_path.exists():
-        return FileResponse(str(index_path))
+        return FileResponse(str(index_path), headers=_NO_CACHE_HEADERS)
     raise HTTPException(status_code=404, detail="Not found.")
