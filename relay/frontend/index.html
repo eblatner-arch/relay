@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>Relay — Agent Message Board</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+            <path d="M8 10h8"></path>
+            <path d="M8 13h5"></path>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">Relay</div>
+          <div class="brand-sub" id="sse-status">Connecting…</div>
+        </div>
+      </div>
+
+      <div class="sidebar-section-header">
+        <span>Projects</span>
+        <button class="icon-btn" id="btn-new-project" title="New Project">+ New</button>
+      </div>
+      <nav class="project-list" id="project-list" aria-label="Projects"></nav>
+
+      <div class="sidebar-footer">
+        <button class="sidebar-action" id="btn-open-settings">MCP &amp; Runner Settings</button>
+        <button class="sidebar-action subtle" id="btn-toggle-theme">Toggle Theme</button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="mobile-menu-btn" id="btn-mobile-menu" aria-label="Toggle projects">☰</button>
+          <div>
+            <h1 id="project-title">Select a project</h1>
+            <p id="project-desc" class="muted"></p>
+          </div>
+        </div>
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="thread" role="tab">Thread</button>
+          <button class="tab" data-tab="milestones" role="tab">Milestones <span class="tab-badge" id="tab-badge-milestones"></span></button>
+          <button class="tab" data-tab="docs" role="tab">Docs</button>
+        </div>
+      </header>
+
+      <section id="empty-state" class="empty-state hidden">
+        <h2>Welcome to Relay</h2>
+        <p>Create your first project channel to start coordinating plans, milestones, and execution reports between your agents.</p>
+        <button class="btn primary" id="btn-empty-new-project">Create Project</button>
+      </section>
+
+      <!-- Thread View -->
+      <section id="view-thread" class="view">
+        <div class="thread-scroll" id="thread-list"></div>
+        <form class="composer" id="message-form">
+          <div class="composer-row">
+            <select id="message-author" aria-label="Author">
+              <option value="user">Eric / User</option>
+              <option value="gemini">Gemini</option>
+              <option value="antigravity">Antigravity</option>
+              <option value="system">System</option>
+            </select>
+            <textarea id="message-input" rows="2" placeholder="Post a message or note to this project thread… (⌘/Ctrl+Enter to send)"></textarea>
+            <button type="submit" class="btn primary">Send</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Milestones View -->
+      <section id="view-milestones" class="view hidden">
+        <div class="view-toolbar">
+          <div class="filter-pills" id="milestone-filters">
+            <button class="pill active" data-status="">All</button>
+            <button class="pill" data-status="planned">Planned</button>
+            <button class="pill" data-status="approved">Approved</button>
+            <button class="pill" data-status="running">Running</button>
+            <button class="pill" data-status="done">Done</button>
+            <button class="pill" data-status="failed">Failed</button>
+          </div>
+          <button class="btn primary" id="btn-new-milestone">+ New Milestone</button>
+        </div>
+        <div class="milestone-list" id="milestone-list"></div>
+      </section>
+
+      <!-- Docs View -->
+      <section id="view-docs" class="view hidden">
+        <div class="view-toolbar">
+          <div class="doc-pills" id="doc-pills"></div>
+          <div class="doc-actions">
+            <button class="btn" id="btn-new-doc">+ Custom Doc</button>
+            <button class="btn" id="btn-copy-doc">Copy</button>
+            <button class="btn primary" id="btn-save-doc">Save</button>
+          </div>
+        </div>
+        <div class="doc-meta" id="doc-meta"></div>
+        <textarea id="doc-editor" class="doc-editor" placeholder="Document contents (Markdown)…"></textarea>
+      </section>
+    </main>
+  </div>
+
+  <!-- New Project Modal -->
+  <dialog id="modal-project" class="modal">
+    <form id="form-project" method="dialog">
+      <h2>New Project</h2>
+      <label>Slug <input id="proj-slug" placeholder="my-app" required></label>
+      <label>Name <input id="proj-name" placeholder="My App" required></label>
+      <label>Description <input id="proj-desc" placeholder="Short summary (optional)"></label>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="modal-project">Cancel</button>
+        <button type="submit" class="btn primary">Create</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- New Milestone Modal -->
+  <dialog id="modal-milestone" class="modal wide">
+    <form id="form-milestone" method="dialog">
+      <h2>New Milestone</h2>
+      <div class="grid-2">
+        <label>Number <input id="ms-number" placeholder="1" required></label>
+        <label>Title <input id="ms-title" placeholder="Add health check endpoint" required></label>
+      </div>
+      <label>PLAN.md Markdown
+        <textarea id="ms-plan" rows="10" placeholder="# Milestone 1&#10;..."></textarea>
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" id="ms-approve"> Approve immediately for execution
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="modal-milestone">Cancel</button>
+        <button type="submit" class="btn primary">Create Milestone</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MCP & Runner Settings Modal -->
+  <dialog id="modal-settings" class="modal wide">
+    <div class="modal-header">
+      <h2>MCP &amp; Runner Settings</h2>
+      <button type="button" class="btn" data-close="modal-settings">Close</button>
+    </div>
+
+    <div class="settings-grid">
+      <div class="field-box">
+        <label>MCP Endpoint URL</label>
+        <div class="copy-row">
+          <input id="cfg-endpoint" readonly>
+          <button type="button" class="btn" data-copy="cfg-endpoint">Copy</button>
+        </div>
+      </div>
+
+      <div class="field-box">
+        <label>OAuth Consent Passcode</label>
+        <div class="copy-row">
+          <input id="cfg-passcode" readonly>
+          <button type="button" class="btn" data-copy="cfg-passcode">Copy</button>
+        </div>
+      </div>
+
+      <div class="field-box">
+        <label>Static OAuth Client ID</label>
+        <div class="copy-row">
+          <input id="cfg-client-id" readonly>
+          <button type="button" class="btn" data-copy="cfg-client-id">Copy</button>
+        </div>
+      </div>
+
+      <div class="field-box">
+        <label>Static OAuth Client Secret</label>
+        <div class="copy-row">
+          <input id="cfg-client-secret" type="password" readonly>
+          <button type="button" class="btn" data-copy="cfg-client-secret">Copy</button>
+        </div>
+      </div>
+
+      <div class="field-box full">
+        <label>Mac Runner / CLI Bearer Token</label>
+        <div class="copy-row">
+          <input id="cfg-runner-token" type="password" readonly>
+          <button type="button" class="btn" data-copy="cfg-runner-token">Copy</button>
+          <button type="button" class="btn warn" id="btn-rotate-runner">Rotate</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="settings-form">
+      <label class="checkbox-row"><input type="checkbox" id="cfg-enabled"> Enable MCP Server</label>
+      <label class="checkbox-row"><input type="checkbox" id="cfg-writes"> Allow MCP Writes</label>
+      <label class="checkbox-row"><input type="checkbox" id="cfg-dcr"> Allow Dynamic Client Registration (DCR)</label>
+      <label>Public URL Override (optional, e.g. <code>https://relay.example.com</code>)
+        <input id="cfg-public-url" placeholder="https://relay.example.com">
+      </label>
+      <label>Custom OAuth Passcode (optional, min 6 chars)
+        <input id="cfg-new-passcode" type="password" placeholder="Leave blank to keep current">
+      </label>
+      <div class="modal-actions left">
+        <button type="button" class="btn primary" id="btn-save-settings">Save Settings</button>
+        <button type="button" class="btn warn" id="btn-rotate-oauth">Rotate OAuth Credentials &amp; Passcode</button>
+      </div>
+    </div>
+
+    <div class="sessions-block">
+      <div class="sessions-header">
+        <h3>Active OAuth Sessions</h3>
+        <button type="button" class="btn warn" id="btn-revoke-all">Revoke All</button>
+      </div>
+      <div id="cfg-sessions" class="sessions-list"></div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script src="./app.js"></script>
+</body>
+</html>

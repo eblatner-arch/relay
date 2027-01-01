@@ -1,0 +1,11 @@
+{
+  "relay_url": "https://relay.example.com",
+  "runner_token": "PASTE_RUNNER_TOKEN_FROM_RELAY_SETTINGS",
+  "poll_interval_seconds": 10,
+  "timeout_seconds": 900,
+  "agy_path": "",
+  "skip_permissions": false,
+  "projects": {
+    "my-app": "/path/to/your/project"
+  }
+}

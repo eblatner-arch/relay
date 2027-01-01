@@ -1,0 +1,282 @@
+"""End-to-end tests for Relay REST API, OAuth 2.1 + PKCE, MCP tools, and runner endpoints."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+from fastapi.testclient import TestClient
+
+from relay.backend import crypto, db, main, oauth_mcp
+
+
+def _pkce_pair() -> tuple[str, str]:
+    verifier = "relay_test_pkce_verifier_1234567890_abcdefghijklmnopqrstuvwxyz"
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
+@pytest.fixture()
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    db_file = tmp_path / "relay.db"
+    key_file = tmp_path / ".relay_key"
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("RELAY_KEY_PATH", str(key_file))
+    crypto.clear_crypto_cache()
+    oauth_mcp._AUTH_CODES.clear()
+    oauth_mcp._PASSCODE_FAILURES.clear()
+    db.init_db()
+    with db.get_db() as conn:
+        oauth_mcp.ensure_mcp_credentials(conn)
+    with TestClient(main.app) as c:
+        yield c
+
+
+def test_health_and_project_lifecycle(client: TestClient):
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ok"
+
+    # Create project
+    r = client.post("/api/projects", json={"slug": "Demo App", "name": "Demo App", "description": "Test proj"})
+    assert r.status_code == 201
+    proj = r.json()
+    assert proj["slug"] == "demo-app"
+
+    # Duplicate slug rejected
+    assert client.post("/api/projects", json={"slug": "demo-app", "name": "Dup"}).status_code == 409
+
+    # Docs upsert + read
+    r = client.put("/api/projects/demo-app/docs/GEMINI.md", json={"content": "# Rules\nKeep terse.", "updated_by": "gemini"})
+    assert r.status_code == 200
+    assert client.get("/api/projects/demo-app/docs/GEMINI.md").json()["content"].startswith("# Rules")
+
+    # Post message + read thread
+    r = client.post("/api/projects/demo-app/messages", json={"author": "user", "body": "Hello board"})
+    assert r.status_code == 201
+    msgs = client.get("/api/projects/demo-app/messages").json()
+    assert len(msgs) == 1
+    assert msgs[0]["body"] == "Hello board"
+
+    # Create milestone + approve
+    r = client.post(
+        "/api/projects/demo-app/milestones",
+        json={"number": "1", "title": "Init", "plan_markdown": "# M1\nDo thing.", "created_by": "gemini"},
+    )
+    assert r.status_code == 201
+    ms = r.json()
+    assert ms["status"] == "planned"
+    assert client.get("/api/projects/demo-app/docs/PLAN.md").json()["content"] == "# M1\nDo thing."
+
+    r = client.post(f"/api/milestones/{ms['id']}/approve")
+    assert r.status_code == 200
+    assert r.json()["status"] == "approved"
+
+    # Delete project
+    assert client.delete("/api/projects/demo-app").status_code == 200
+    assert client.get("/api/projects").json() == []
+
+
+def test_oauth_pkce_dcr_and_mcp_tools(client: TestClient):
+    # Unauthenticated /mcp returns 401 with resource_metadata challenge
+    unauth = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
+    assert unauth.status_code == 401
+    assert "resource_metadata=" in unauth.headers.get("www-authenticate", "")
+
+    # Discovery metadata
+    prm = client.get("/.well-known/oauth-protected-resource").json()
+    assert prm["resource"].endswith("/mcp")
+    prm2 = client.get("/.well-known/oauth-protected-resource/mcp").json()
+    assert prm2 == prm
+    asm = client.get("/.well-known/oauth-authorization-server").json()
+    assert "S256" in asm["code_challenge_methods_supported"]
+    assert asm["registration_endpoint"].endswith("/oauth/register")
+
+    # Fetch passcode from status API
+    status = client.get("/api/mcp/status").json()
+    passcode = status["passcode"]
+    assert passcode
+
+    # Dynamic Client Registration
+    reg = client.post(
+        "/oauth/register",
+        json={
+            "client_name": "Test Gemini Client",
+            "redirect_uris": ["https://client.example.com/callback"],
+            "token_endpoint_auth_method": "none",
+        },
+    )
+    assert reg.status_code == 201
+    client_id = reg.json()["client_id"]
+
+    verifier, challenge = _pkce_pair()
+
+    # Authorize GET renders consent form
+    page = client.get(
+        "/oauth/authorize",
+        params={
+            "client_id": client_id,
+            "redirect_uri": "https://client.example.com/callback",
+            "response_type": "code",
+            "state": "xyz123",
+            "scope": "relay:read relay:write",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        },
+    )
+    assert page.status_code == 200
+    assert "Authorize Relay MCP" in page.text
+
+    # Bad passcode rejected
+    bad = client.post(
+        "/oauth/authorize",
+        data={
+            "client_id": client_id,
+            "redirect_uri": "https://client.example.com/callback",
+            "state": "xyz123",
+            "scope": "relay:read relay:write",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "passcode": "WRONG-PASS",
+            "decision": "approve",
+        },
+        follow_redirects=False,
+    )
+    assert bad.status_code == 400
+    assert "Invalid passcode" in bad.text
+
+    # Correct passcode redirects with code
+    ok = client.post(
+        "/oauth/authorize",
+        data={
+            "client_id": client_id,
+            "redirect_uri": "https://client.example.com/callback",
+            "state": "xyz123",
+            "scope": "relay:read relay:write",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "passcode": passcode,
+            "decision": "approve",
+        },
+        follow_redirects=False,
+    )
+    assert ok.status_code == 302
+    loc = urlparse(ok.headers["location"])
+    qs = parse_qs(loc.query)
+    assert qs["state"] == ["xyz123"]
+    code = qs["code"][0]
+
+    # Token exchange with PKCE verifier
+    tok = client.post(
+        "/oauth/token",
+        data={
+            "grant_type": "authorization_code",
+            "client_id": client_id,
+            "code": code,
+            "redirect_uri": "https://client.example.com/callback",
+            "code_verifier": verifier,
+        },
+    )
+    assert tok.status_code == 200
+    tokens = tok.json()
+    access = tokens["access_token"]
+    refresh = tokens["refresh_token"]
+    headers = {"Authorization": f"Bearer {access}"}
+
+    # MCP initialize + tools/list
+    init_res = client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
+    assert init_res.status_code == 200
+    assert init_res.json()["result"]["serverInfo"]["name"] == "relay-mcp"
+
+    tools_res = client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    tool_names = {t["name"] for t in tools_res.json()["result"]["tools"]}
+    assert {"list_projects", "create_project", "read_thread", "post_message", "put_doc", "create_milestone", "update_milestone", "get_pending_work"}.issubset(tool_names)
+
+    # Create project & milestone via MCP
+    def call_tool(cid: int, name: str, args: dict):
+        res = client.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": cid, "method": "tools/call", "params": {"name": name, "arguments": args}},
+        )
+        assert res.status_code == 200
+        body = res.json()["result"]
+        assert not body.get("isError"), body
+        return json.loads(body["content"][0]["text"])
+
+    proj = call_tool(3, "create_project", {"slug": "mcp-proj", "name": "MCP Project"})
+    assert proj["slug"] == "mcp-proj"
+
+    call_tool(4, "put_doc", {"project_slug": "mcp-proj", "name": "GEMINI.md", "content": "# Rules"})
+    ms = call_tool(
+        5,
+        "create_milestone",
+        {"project_slug": "mcp-proj", "number": "1", "title": "Wire endpoint", "plan_markdown": "# Plan 1", "auto_approve": True},
+    )
+    assert ms["status"] == "approved"
+
+    pending = call_tool(6, "get_pending_work", {"role": "antigravity"})
+    assert len(pending["approved_for_antigravity"]) == 1
+
+    updated = call_tool(
+        7,
+        "update_milestone",
+        {"milestone_id": ms["id"], "status": "done", "report": "All green.", "second_eyes": "none", "commit_hash": "abc1234"},
+    )
+    assert updated["status"] == "done"
+
+    thread = call_tool(8, "read_thread", {"project_slug": "mcp-proj"})
+    assert len(thread["messages"]) >= 2
+
+    # Refresh token rotation
+    ref_res = client.post(
+        "/oauth/token",
+        data={"grant_type": "refresh_token", "client_id": client_id, "refresh_token": refresh},
+    )
+    assert ref_res.status_code == 200
+    assert ref_res.json()["access_token"] != access
+
+
+def test_runner_claim_and_complete(client: TestClient):
+    status = client.get("/api/mcp/status").json()
+    runner_headers = {"Authorization": f"Bearer {status['runner_token']}"}
+
+    # Missing auth fails
+    assert client.get("/api/runner/next").status_code == 401
+
+    client.post("/api/projects", json={"slug": "alpha", "name": "Alpha"})
+    client.put("/api/projects/alpha/docs/GEMINI.md", json={"content": "# GEMINI rules"})
+    ms = client.post(
+        "/api/projects/alpha/milestones",
+        json={"number": "1", "title": "First", "plan_markdown": "# PLAN 1", "auto_approve": True},
+    ).json()
+
+    # Claim respects slug filter
+    assert client.get("/api/runner/next?slugs=other", headers=runner_headers).json()["job"] is None
+    job = client.get("/api/runner/next?slugs=alpha", headers=runner_headers).json()["job"]
+    assert job is not None
+    assert job["milestone_id"] == ms["id"]
+    assert job["docs"]["GEMINI.md"] == "# GEMINI rules"
+    assert job["docs"]["PLAN.md"] == "# PLAN 1"
+
+    # Second poll returns None (atomic claim)
+    assert client.get("/api/runner/next?slugs=alpha", headers=runner_headers).json()["job"] is None
+
+    # Complete milestone
+    done = client.post(
+        f"/api/runner/complete/{ms['id']}",
+        headers=runner_headers,
+        json={"status": "done", "report": "Passed 10/10", "second_eyes": "none", "commit_hash": "deadbee"},
+    )
+    assert done.status_code == 200
+    assert done.json()["status"] == "done"
+
+    # Thread now contains plan, pickup, and report
+    msgs = client.get("/api/projects/alpha/messages").json()
+    assert len(msgs) == 3
+    assert "deadbee" in msgs[-1]["body"]
