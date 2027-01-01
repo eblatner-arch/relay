@@ -959,6 +959,49 @@ def test_runner_project_dir_discovery_and_autocreate(tmp_path: Path):
     assert runner._resolve_project_dir(cfg, "../escape", "Escape") is None
 
 
+def test_runner_usage_and_quota_formatting():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("relay_runner", Path("mac-runner/relay_runner.py"))
+    runner = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(runner)
+
+    raw_json = json.dumps(
+        {
+            "response": "All set!\n",
+            "duration_seconds": 1.34,
+            "usage": {"total_tokens": 19018, "cache_read_tokens": 14200, "thinking_tokens": 15},
+        }
+    )
+    text, meta = runner._parse_agy_json_output(raw_json)
+    assert text == "All set!"
+    assert meta["usage"]["total_tokens"] == 19018
+
+    # Fallback when stdout is plain text
+    plain, empty_meta = runner._parse_agy_json_output("plain reply")
+    assert plain == "plain reply"
+    assert empty_meta == {}
+
+    raw_usage = (
+        "\r\x1b[32m⠋ Fetching usage...\x1b[0m\rQuota:\n"
+        "Gemini Models          Weekly Limit Remaining     58%   2027-01-03 17:08 EST\n"
+        "Gemini Models          Five Hour Limit Remaining  45%   2027-01-01 01:18 EST\n"
+        "Claude and GPT models  Weekly Limit Remaining     100%\n"
+    )
+    quota = runner._parse_quota_output(raw_usage)
+    assert quota == "5h `45%` / 1w `58%`"
+
+    footer = runner._format_usage_footer("gemini-helium-medium", meta, quota)
+    assert "`gemini-helium-medium`" in footer
+    assert "19.0k tok" in footer
+    assert "14.2k cached" in footer
+    assert "15 think" in footer
+    assert "1.3s" in footer
+    assert "Quota: 5h `45%` / 1w `58%`" in footer
+
+
+
 
 
 

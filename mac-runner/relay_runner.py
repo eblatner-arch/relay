@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -158,6 +158,98 @@ def http_json(
     req = Request(url, data=data, method=method, headers=headers)
     with _HTTP_OPENER.open(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _fmt_tok(n: int) -> str:
+    if n >= 1000:
+        return f"{n / 1000:.1f}k"
+    return str(n)
+
+
+def _parse_agy_json_output(raw_stdout: str) -> Tuple[str, Dict[str, Any]]:
+    text = (raw_stdout or "").strip()
+    if not text:
+        return "", {}
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return text, {}
+    if not isinstance(parsed, dict) or "response" not in parsed:
+        return text, {}
+    meta: Dict[str, Any] = {}
+    if isinstance(parsed.get("duration_seconds"), (int, float)):
+        meta["duration_seconds"] = float(parsed["duration_seconds"])
+    if isinstance(parsed.get("usage"), dict):
+        meta["usage"] = parsed["usage"]
+    return str(parsed.get("response") or "").strip(), meta
+
+
+def _parse_quota_output(raw: str) -> str:
+    cleaned = _ANSI_RE.sub("", (raw or "").replace("\r", "\n"))
+    five_h = ""
+    weekly = ""
+    for line in cleaned.splitlines():
+        if "gemini models" not in line.lower():
+            continue
+        m_pct = re.search(r"(\d+)\s*%", line)
+        if not m_pct:
+            continue
+        low = line.lower()
+        if "five hour" in low:
+            five_h = f"{m_pct.group(1)}%"
+        elif "weekly" in low:
+            weekly = f"{m_pct.group(1)}%"
+    parts = []
+    if five_h:
+        parts.append(f"5h `{five_h}`")
+    if weekly:
+        parts.append(f"1w `{weekly}`")
+    return " / ".join(parts)
+
+
+def _fetch_quota_summary(agy_bin: str) -> str:
+    try:
+        proc = subprocess.run([agy_bin, "usage"], capture_output=True, text=True, timeout=10)
+        if proc.returncode != 0:
+            return ""
+        return _parse_quota_output((proc.stdout or "") + "\n" + (proc.stderr or ""))
+    except Exception:
+        return ""
+
+
+def _format_usage_footer(model: str, meta: Dict[str, Any], quota: str) -> str:
+    parts: List[str] = [f"`{model or 'default'}`"]
+    usage = meta.get("usage") if isinstance(meta.get("usage"), dict) else {}
+    total = int(usage.get("total_tokens") or 0)
+    cached = int(usage.get("cache_read_tokens") or 0)
+    think = int(usage.get("thinking_tokens") or 0)
+    if total > 0:
+        detail_bits: List[str] = []
+        if cached > 0:
+            detail_bits.append(f"{_fmt_tok(cached)} cached")
+        if think > 0:
+            detail_bits.append(f"{_fmt_tok(think)} think")
+        tok_str = f"{_fmt_tok(total)} tok"
+        if detail_bits:
+            tok_str += f" ({', '.join(detail_bits)})"
+        parts.append(tok_str)
+    dur = meta.get("duration_seconds")
+    if isinstance(dur, (int, float)) and dur > 0:
+        parts.append(f"{dur:.1f}s")
+    if quota:
+        parts.append(f"Quota: {quota}")
+    return "---\n" + " · ".join(parts)
+
+
+def _append_footer(body: str, footer: str, max_len: int = 4000) -> str:
+    if not footer:
+        return body[:max_len]
+    sep = "\n\n" if body else ""
+    budget = max(0, max_len - len(sep) - len(footer))
+    return f"{body[:budget]}{sep}{footer}"
 
 
 def parse_report_fields(stdout: str) -> Dict[str, str]:
@@ -325,15 +417,19 @@ def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
         cmd.extend(["--model", chosen_model])
     if bool(cfg.get("skip_permissions", False)):
         cmd.append("--dangerously-skip-permissions")
-    cmd.extend(["-p", prompt])
+    cmd.extend(["--output-format", "json", "-p", prompt])
 
     timeout = int(cfg.get("timeout_seconds", 900))
     model_label = chosen_model or "default"
     print(f"[relay-runner] Running milestone {slug} M{number}: {title} in {repo_dir} (model={model_label})", flush=True)
     try:
         proc = subprocess.run(cmd, cwd=str(repo_dir), capture_output=True, text=True, timeout=timeout)
-        fields = parse_report_fields(proc.stdout)
+        response_text, meta = _parse_agy_json_output(proc.stdout)
+        quota = _fetch_quota_summary(agy_bin)
+        footer = _format_usage_footer(model_label, meta, quota)
+        fields = parse_report_fields(response_text)
         if proc.returncode == 0:
+            fields["report"] = _append_footer(fields["report"], footer, 4000)
             payload = {"status": "done", **fields}
         else:
             stderr_tail = _redact_secrets((proc.stderr or "").strip()[-1500:], secrets_to_redact)
@@ -342,10 +438,11 @@ def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
                 report = f"{report}\n\nstderr:\n{stderr_tail}"
             payload = {
                 "status": "failed",
-                "report": _redact_secrets(report, secrets_to_redact)[:4000],
+                "report": _append_footer(_redact_secrets(report, secrets_to_redact), footer, 4000),
                 "second_eyes": fields["second_eyes"],
                 "commit_hash": fields["commit_hash"],
             }
+        print(f"[relay-runner] Usage {slug} M{number}: {footer.replace(chr(10), ' ')}", flush=True)
     except subprocess.TimeoutExpired:
         payload = {"status": "failed", "report": f"Timed out after {timeout}s."}
     except Exception as exc:
@@ -423,15 +520,18 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
     if chat_model:
         cmd.extend(["--model", chat_model])
     # Never pass --dangerously-skip-permissions for automatic chat replies.
-    cmd.extend(["-p", prompt])
+    cmd.extend(["--output-format", "json", "-p", prompt])
 
     timeout = int(cfg.get("timeout_seconds", 900))
     model_label = chat_model or "default"
     print(f"[relay-runner] Replying to {slug} msg {msg_id} from {item.get('author')} (model={model_label})", flush=True)
     try:
         proc = subprocess.run(cmd, cwd=str(repo_dir), capture_output=True, text=True, timeout=timeout)
-        if proc.returncode == 0 and (proc.stdout or "").strip():
-            reply_body = proc.stdout.strip()[:4000]
+        response_text, meta = _parse_agy_json_output(proc.stdout)
+        quota = _fetch_quota_summary(agy_bin)
+        footer = _format_usage_footer(model_label, meta, quota)
+        if proc.returncode == 0 and response_text:
+            reply_body = _append_footer(response_text, footer, 4000)
             author = "antigravity"
             kind = "chat"
         else:
@@ -439,8 +539,10 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
             reply_body = f"Auto-reply failed (exit {proc.returncode})."
             if stderr_tail:
                 reply_body += f"\n\n```\n{stderr_tail}\n```"
+            reply_body = _append_footer(reply_body, footer, 4000)
             author = "system"
             kind = "system"
+        print(f"[relay-runner] Usage {slug} msg {msg_id}: {footer.replace(chr(10), ' ')}", flush=True)
     except subprocess.TimeoutExpired:
         reply_body = f"Auto-reply timed out after {timeout}s."
         author = "system"
