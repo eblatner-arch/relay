@@ -579,6 +579,17 @@ def _format_transcript(messages: List[Dict[str, Any]]) -> str:
     return "\n\n".join(lines)
 
 
+_MENTION_AGY_RE = re.compile(r"(?i)(?:^|\s)@(?:agy|antigravity)\b")
+
+
+def _should_auto_reply(item: Dict[str, Any]) -> bool:
+    author = str(item.get("author") or "").strip().lower()
+    body = str(item.get("body") or "")
+    if author == "gemini":
+        return bool(_MENTION_AGY_RE.search(body)) or ("?" in body)
+    return True
+
+
 def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_turns: int) -> None:
     relay_url = _validate_relay_url(str(cfg["relay_url"]))
     token = str(cfg["runner_token"])
@@ -603,6 +614,13 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
             extra_headers=cf_headers,
         )
         print(f"[relay-runner] Loop limit reached on {slug} (msg {msg_id}); paused.", flush=True)
+        return
+
+    if not _should_auto_reply(item):
+        print(
+            f"[relay-runner] Skipping {slug} msg {msg_id} from {item.get('author')} (no @agy mention or question).",
+            flush=True,
+        )
         return
 
     repo_dir = _resolve_project_dir(cfg, slug, str(item.get("project_name") or ""), allow_create=False)

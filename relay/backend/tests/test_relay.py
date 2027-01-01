@@ -1105,6 +1105,21 @@ def test_runner_doc_project_root_and_empty_report_guard(tmp_path: Path, monkeypa
     assert not (ws / "file-backup-tcc").exists()
 
 
+def test_runner_should_auto_reply_filter():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("relay_runner", Path("mac-runner/relay_runner.py"))
+    runner = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(runner)
+
+    assert runner._should_auto_reply({"author": "gemini", "body": "Queued Milestone 1 (planned). Approve in Relay when ready."}) is False
+    assert runner._should_auto_reply({"author": "gemini", "body": "@agy can you check line 42?"}) is True
+    assert runner._should_auto_reply({"author": "gemini", "body": "@antigravity please inspect build_app.sh"}) is True
+    assert runner._should_auto_reply({"author": "gemini", "body": "Did the build pass cleanly?"}) is True
+    assert runner._should_auto_reply({"author": "user", "body": "@agy status"}) is True
+
+
 def test_runner_usage_and_quota_formatting():
     import importlib.util
 
