@@ -170,11 +170,12 @@ def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
         "Batch your initial file reads in Turn 1, follow the scope lock strictly, "
         "run the Verification Command, and give a terse report with a Second Eyes section."
     )
-    cmd = [agy_bin, "-p", prompt]
+    cmd = [agy_bin]
     if chosen_model:
         cmd.extend(["--model", chosen_model])
     if bool(cfg.get("skip_permissions", False)):
         cmd.append("--dangerously-skip-permissions")
+    cmd.extend(["-p", prompt])
 
     timeout = int(cfg.get("timeout_seconds", 900))
     model_label = chosen_model or "default"
@@ -263,12 +264,13 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
         "Output ONLY your reply body for the thread."
     )
 
-    cmd = [agy_bin, "-p", prompt]
+    cmd = [agy_bin]
     chat_model = str(cfg.get("chat_model") or "").strip()
     if chat_model:
         cmd.extend(["--model", chat_model])
     if bool(cfg.get("skip_permissions", False)):
         cmd.append("--dangerously-skip-permissions")
+    cmd.extend(["-p", prompt])
 
     timeout = int(cfg.get("timeout_seconds", 900))
     model_label = chat_model or "default"
