@@ -16,7 +16,7 @@
    - `get_pending_work`
 3. **Optional Home Assistant Notifications (`relay/backend/notify.py`)** — Sends push notifications when a new milestone plan is posted or when a milestone finishes (`done`/`failed`).
 4. **Zero-Dependency Local Runner (`mac-runner/relay_runner.py`)** — Python 3 stdlib-only poller that claims `approved` milestones, syncs `GEMINI.md`, `CODEBASE_MAP.md`, and `PLAN.md` into your mapped local repository, runs a fresh `agy -p` session, and posts the terse report, `Second Eyes`, and commit hash straight back to Relay.
-5. **Planner Skill (`docs/relay-planner-skill/SKILL.md`)** — Ready-to-upload Gemini Skill using Relay's MCP tools.
+5. **Planner Skill (`docs/relay-planner/SKILL.md`)** — Ready-to-upload Gemini Skill using Relay's MCP tools.
 
 ## Quickstart
 
@@ -35,7 +35,7 @@
 1. Open Gemini on desktop → **Settings → Connected Apps → Custom apps → Add a custom app**.
 2. Enter `https://relay.example.com/mcp`.
 3. Sign in with Google SSO through Cloudflare Access (or enter Relay's OAuth Passcode if using built-in OAuth).
-4. Upload [`docs/relay-planner-skill/SKILL.md`](docs/relay-planner-skill/SKILL.md) under **Customize → Skills** in Gemini.
+4. Upload [`docs/relay-planner/SKILL.md`](docs/relay-planner/SKILL.md) under **Customize → Skills** in Gemini.
 
 ### 4. Connect the Local Auto-Runner (Optional)
 1. Copy `mac-runner/config.example.json` to `mac-runner/config.json` (gitignored).
