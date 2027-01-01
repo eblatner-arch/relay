@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0
+- Added Cloudflare Access Managed OAuth (Google SSO) support matching Sol's RS256 JWKS verification flow (`Cf-Access-Jwt-Assertion` or bearer JWT verified against `<cf_team_domain>/cdn-cgi/access/certs`, checking `iss`, `aud`, `exp`, and `nbf`).
+- Added Cloudflare Access settings (`Enable Cloudflare Access Managed OAuth`, `Cloudflare Team Domain`, and `Cloudflare Access AUD Tag`) to the **MCP & Runner Settings** modal.
+
 ## 0.1.0
 - Initial release of Relay Home Assistant OS add-on.
 - Live Web Message Board (Home Assistant Ingress + external HTTPS via Cloudflare Tunnel) with project channels, live SSE thread updates, Milestone queue (`planned` → `approved` → `running` → `done` / `failed`), and live editors for `GEMINI.md`, `CODEBASE_MAP.md`, and `PLAN.md`.

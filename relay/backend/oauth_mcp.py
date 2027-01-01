@@ -14,6 +14,10 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
+from urllib.request import Request as UrlRequest, urlopen
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from .crypto import decrypt_secret, encrypt_secret
 from .notify import send_ha_notification
@@ -25,13 +29,15 @@ AUTH_CODE_TTL_SECONDS = 300  # 5 minutes
 MAX_FAILED_PASSCODE_ATTEMPTS = 5
 PASSCODE_LOCKOUT_SECONDS = 600  # 10 minutes
 MAX_AUDIT_ENTRIES = 60
+CF_JWKS_CACHE_TTL_SECONDS = 3600  # 1 hour
 
 VALID_MILESTONE_STATUSES = ("planned", "approved", "running", "done", "failed")
 VALID_AUTHORS = ("user", "gemini", "antigravity", "system")
 
-# In-memory short-lived state (auth codes + passcode failure timestamps)
+# In-memory short-lived state (auth codes + passcode failure timestamps + CF JWKS cache)
 _AUTH_CODES: Dict[str, Dict[str, Any]] = {}
 _PASSCODE_FAILURES: Dict[str, List[float]] = {}
+_CF_JWKS_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
@@ -241,6 +247,137 @@ def resolve_public_origin(conn: sqlite3.Connection, headers: Mapping[str, str], 
     return f"{proto}://{host}".rstrip("/")
 
 
+def _normalize_cf_team_domain(raw: str) -> str:
+    cleaned = (raw or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if cleaned.startswith("http://"):
+        cleaned = "https://" + cleaned[len("http://"):]
+    if not cleaned.startswith("https://"):
+        cleaned = f"https://{cleaned}.cloudflareaccess.com" if "." not in cleaned else f"https://{cleaned}"
+    parsed = urlparse(cleaned)
+    if not parsed.netloc or "." not in parsed.netloc:
+        raise ValueError("Cloudflare Team Domain must look like https://yourteam.cloudflareaccess.com")
+    return f"https://{parsed.netloc.lower()}"
+
+
+def _b64url_decode(segment: str) -> bytes:
+    pad = "=" * (-len(segment) % 4)
+    return base64.urlsafe_b64decode(segment + pad)
+
+
+def _jwk_to_rsa_public_key(jwk: Dict[str, Any]) -> Any:
+    if jwk.get("kty") != "RSA" or not jwk.get("n") or not jwk.get("e"):
+        return None
+    n = int.from_bytes(_b64url_decode(str(jwk["n"])), "big")
+    e = int.from_bytes(_b64url_decode(str(jwk["e"])), "big")
+    return rsa.RSAPublicNumbers(e, n).public_key()
+
+
+def _fetch_cf_jwks(team_domain: str, *, force_refresh: bool = False) -> Dict[str, Any]:
+    now = time.time()
+    cached = _CF_JWKS_CACHE.get(team_domain)
+    if not force_refresh and cached and (now - cached[0]) < CF_JWKS_CACHE_TTL_SECONDS:
+        return cached[1]
+    certs_url = f"{team_domain.rstrip('/')}/cdn-cgi/access/certs"
+    req = UrlRequest(certs_url, headers={"Accept": "application/json", "User-Agent": "Relay-MCP/0.2"})
+    with urlopen(req, timeout=5) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    keys_by_kid: Dict[str, Any] = {}
+    for jwk in data.get("keys") or []:
+        kid = str(jwk.get("kid") or "").strip()
+        pub = _jwk_to_rsa_public_key(jwk)
+        if kid and pub is not None:
+            keys_by_kid[kid] = pub
+    _CF_JWKS_CACHE[team_domain] = (now, keys_by_kid)
+    return keys_by_kid
+
+
+def verify_cf_access_jwt(
+    conn: sqlite3.Connection,
+    jwt_token: str,
+    *,
+    jwks_override: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Cryptographically verifies a Cloudflare Access `Cf-Access-Jwt-Assertion` JWT
+    (RS256 signature against Cloudflare's JWKS + issuer, audience, and expiry checks).
+    """
+    if _get_setting(conn, "mcp_enabled") == "false":
+        return None
+    if _get_setting(conn, "mcp_cf_access_enabled") != "true":
+        return None
+    team_domain = _get_setting(conn, "mcp_cf_team_domain").strip().rstrip("/")
+    expected_aud = _get_setting(conn, "mcp_cf_aud").strip()
+    token = (jwt_token or "").strip()
+    if not team_domain or not expected_aud or not token:
+        return None
+
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    header_b64, payload_b64, sig_b64 = parts
+    try:
+        header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
+        payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        signature = _b64url_decode(sig_b64)
+    except Exception:
+        return None
+
+    if header.get("alg") != "RS256":
+        return None
+    kid = str(header.get("kid") or "").strip()
+    if not kid:
+        return None
+
+    now = time.time()
+    skew = 30
+    exp = payload.get("exp")
+    if not isinstance(exp, (int, float)) or float(exp) <= (now - skew):
+        return None
+    nbf = payload.get("nbf")
+    if isinstance(nbf, (int, float)) and float(nbf) > (now + skew):
+        return None
+
+    iss = str(payload.get("iss") or "").strip().rstrip("/").lower()
+    if iss != team_domain.lower():
+        return None
+
+    aud_claim = payload.get("aud")
+    aud_list = aud_claim if isinstance(aud_claim, list) else ([aud_claim] if isinstance(aud_claim, str) else [])
+    if not any(hmac.compare_digest(str(a), expected_aud) for a in aud_list):
+        return None
+
+    try:
+        if jwks_override is not None:
+            keys_by_kid = jwks_override
+        else:
+            keys_by_kid = _fetch_cf_jwks(team_domain, force_refresh=False)
+            if kid not in keys_by_kid:
+                keys_by_kid = _fetch_cf_jwks(team_domain, force_refresh=True)
+    except Exception:
+        return None
+
+    pub_key = keys_by_kid.get(kid)
+    if pub_key is None:
+        return None
+
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    try:
+        pub_key.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
+    except Exception:
+        return None
+
+    email = str(payload.get("email") or payload.get("sub") or "Cloudflare Access").strip()
+    return {
+        "session_id": "cf_access",
+        "client_id": "cloudflare_access",
+        "client_name": f"Cloudflare Access ({email})",
+        "email": email,
+        "scope": "relay:read relay:write",
+    }
+
+
 def get_mcp_status(conn: sqlite3.Connection, request_origin: str = "") -> Dict[str, Any]:
     creds = ensure_mcp_credentials(conn)
     origin = (_get_setting(conn, "mcp_public_url").strip().rstrip("/") or request_origin.rstrip("/"))
@@ -271,6 +408,9 @@ def get_mcp_status(conn: sqlite3.Connection, request_origin: str = "") -> Dict[s
         "enabled": _get_setting(conn, "mcp_enabled") != "false",
         "allow_writes": _get_setting(conn, "mcp_allow_writes") != "false",
         "allow_dcr": _get_setting(conn, "mcp_allow_dcr") != "false",
+        "cf_access_enabled": _get_setting(conn, "mcp_cf_access_enabled") == "true",
+        "cf_team_domain": _get_setting(conn, "mcp_cf_team_domain").strip(),
+        "cf_aud": _get_setting(conn, "mcp_cf_aud").strip(),
         "public_url": _get_setting(conn, "mcp_public_url").strip(),
         "endpoint_url": f"{origin}/mcp" if origin else "/mcp",
         "client_id": creds["client_id"],
@@ -290,6 +430,9 @@ def save_mcp_settings(
     allow_dcr: Optional[bool] = None,
     public_url: Optional[str] = None,
     passcode: Optional[str] = None,
+    cf_access_enabled: Optional[bool] = None,
+    cf_team_domain: Optional[str] = None,
+    cf_aud: Optional[str] = None,
 ) -> None:
     if enabled is not None:
         _set_setting(conn, "mcp_enabled", "true" if enabled else "false")
@@ -297,6 +440,13 @@ def save_mcp_settings(
         _set_setting(conn, "mcp_allow_writes", "true" if allow_writes else "false")
     if allow_dcr is not None:
         _set_setting(conn, "mcp_allow_dcr", "true" if allow_dcr else "false")
+    if cf_access_enabled is not None:
+        _set_setting(conn, "mcp_cf_access_enabled", "true" if cf_access_enabled else "false")
+    if cf_team_domain is not None:
+        normalized = _normalize_cf_team_domain(cf_team_domain)
+        _set_setting(conn, "mcp_cf_team_domain", normalized)
+    if cf_aud is not None:
+        _set_setting(conn, "mcp_cf_aud", cf_aud.strip())
     if public_url is not None:
         cleaned = public_url.strip().rstrip("/")
         if cleaned:
@@ -1209,7 +1359,7 @@ def handle_mcp_rpc(
             "result": {
                 "protocolVersion": client_proto or MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "relay-mcp", "version": "0.1.0"},
+                "serverInfo": {"name": "relay-mcp", "version": "0.2.0"},
             },
         }
 

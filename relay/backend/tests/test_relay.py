@@ -280,3 +280,54 @@ def test_runner_claim_and_complete(client: TestClient):
     msgs = client.get("/api/projects/alpha/messages").json()
     assert len(msgs) == 3
     assert "deadbee" in msgs[-1]["body"]
+
+
+def test_cf_access_jwt_verification(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    import time
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+    team_domain = "https://yourteam.cloudflareaccess.com"
+    aud_tag = "a" * 64
+    kid = "test-kid-1"
+
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub = priv.public_key()
+
+    def b64u(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    def sign_jwt(payload: dict) -> str:
+        header_b64 = b64u(json.dumps({"alg": "RS256", "kid": kid, "typ": "JWT"}).encode("utf-8"))
+        payload_b64 = b64u(json.dumps(payload).encode("utf-8"))
+        sig = priv.sign(f"{header_b64}.{payload_b64}".encode("ascii"), padding.PKCS1v15(), hashes.SHA256())
+        return f"{header_b64}.{payload_b64}.{b64u(sig)}"
+
+    monkeypatch.setattr(oauth_mcp, "_fetch_cf_jwks", lambda domain, force_refresh=False: {kid: pub})
+
+    res = client.put(
+        "/api/mcp/settings",
+        json={"cf_access_enabled": True, "cf_team_domain": "yourteam", "cf_aud": aud_tag},
+    )
+    assert res.status_code == 200
+    assert res.json()["cf_team_domain"] == team_domain
+    assert res.json()["cf_access_enabled"] is True
+
+    now = int(time.time())
+    valid_jwt = sign_jwt({"iss": team_domain, "aud": [aud_tag], "exp": now + 600, "email": "user@example.com"})
+    r = client.post(
+        "/mcp",
+        headers={"Cf-Access-Jwt-Assertion": valid_jwt},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+    )
+    assert r.status_code == 200
+    assert len(r.json()["result"]["tools"]) >= 10
+
+    # Wrong audience -> 401
+    bad_aud = sign_jwt({"iss": team_domain, "aud": ["b" * 64], "exp": now + 600})
+    assert client.post("/mcp", headers={"Cf-Access-Jwt-Assertion": bad_aud}, json={"jsonrpc": "2.0", "id": 2, "method": "ping"}).status_code == 401
+
+    # Expired token -> 401
+    expired = sign_jwt({"iss": team_domain, "aud": [aud_tag], "exp": now - 600})
+    assert client.post("/mcp", headers={"Cf-Access-Jwt-Assertion": expired}, json={"jsonrpc": "2.0", "id": 3, "method": "ping"}).status_code == 401
+

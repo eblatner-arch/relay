@@ -195,6 +195,13 @@
       <label class="checkbox-row"><input type="checkbox" id="cfg-enabled"> Enable MCP Server</label>
       <label class="checkbox-row"><input type="checkbox" id="cfg-writes"> Allow MCP Writes</label>
       <label class="checkbox-row"><input type="checkbox" id="cfg-dcr"> Allow Dynamic Client Registration (DCR)</label>
+      <label class="checkbox-row"><input type="checkbox" id="cfg-cf-enabled"> Enable Cloudflare Access Managed OAuth (Google SSO)</label>
+      <label>Cloudflare Team Domain (e.g. <code>https://yourteam.cloudflareaccess.com</code>)
+        <input id="cfg-cf-team-domain" placeholder="https://yourteam.cloudflareaccess.com">
+      </label>
+      <label>Cloudflare Access AUD Tag
+        <input id="cfg-cf-aud" placeholder="64-char AUD tag from Cloudflare Access">
+      </label>
       <label>Public URL Override (optional, e.g. <code>https://relay.example.com</code>)
         <input id="cfg-public-url" placeholder="https://relay.example.com">
       </label>

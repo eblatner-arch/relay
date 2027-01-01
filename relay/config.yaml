@@ -1,5 +1,5 @@
 name: "Relay — Agent Message Board & MCP"
-version: "0.1.0"
+version: "0.2.0"
 slug: "relay"
 description: "Self-hosted agent message board, milestone queue, project docs, and OAuth 2.1 Streamable HTTP MCP server for coordinating planner and executor agents."
 url: "https://github.com/eblatner-arch/relay"

@@ -295,6 +295,9 @@
     $("cfg-enabled").checked = Boolean(data.enabled);
     $("cfg-writes").checked = Boolean(data.allow_writes);
     $("cfg-dcr").checked = Boolean(data.allow_dcr);
+    $("cfg-cf-enabled").checked = Boolean(data.cf_access_enabled);
+    $("cfg-cf-team-domain").value = data.cf_team_domain || "";
+    $("cfg-cf-aud").value = data.cf_aud || "";
     $("cfg-public-url").value = data.public_url || "";
     $("cfg-new-passcode").value = "";
 
@@ -472,6 +475,9 @@
             enabled: $("cfg-enabled").checked,
             allow_writes: $("cfg-writes").checked,
             allow_dcr: $("cfg-dcr").checked,
+            cf_access_enabled: $("cfg-cf-enabled").checked,
+            cf_team_domain: $("cfg-cf-team-domain").value.trim(),
+            cf_aud: $("cfg-cf-aud").value.trim(),
             public_url: $("cfg-public-url").value.trim(),
             passcode: $("cfg-new-passcode").value.trim() || undefined,
           }),

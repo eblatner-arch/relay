@@ -15,11 +15,11 @@ Relay runs a lightweight FastAPI + SQLite WAL server on port `8000` with Home As
 
 Route your public hostname (e.g., `https://relay.example.com`) to the add-on's internal Docker hostname on port `8000` (check the add-on **Info** page in Home Assistant for the exact hostname, typically `<repo-hash>-relay:8000`).
 
-> **Note:** If you put Cloudflare Access in front of the Web UI, bypass Access on these machine-facing paths so OAuth 2.1 and MCP clients can discover metadata and authenticate directly with Relay:
-> - `/.well-known/*`
-> - `/oauth/*`
-> - `/mcp`
-> - `/api/runner/*`
+> **Cloudflare Access Managed OAuth (Google SSO):** Enable **Managed OAuth / Dynamic Client Registration** on your Cloudflare Access application for `relay.example.com`, then open Relay → **MCP & Runner Settings**, enable **Cloudflare Access Managed OAuth (Google SSO)**, and paste your **Cloudflare Team Domain** (`https://yourteam.cloudflareaccess.com`) and the app's **AUD Tag**.
+>
+> For the local Mac auto-runner (`mac-runner/relay_runner.py`), add a path-scoped **Bypass** Access application for `relay.example.com/api/runner` so the runner can authenticate directly with its Relay bearer token.
+>
+> *(Alternatively, if you prefer Relay's built-in OAuth 2.1 + passcode consent screen instead of Cloudflare Access Managed OAuth, bypass Access on `/.well-known/*`, `/oauth/*`, `/mcp`, and `/api/runner/*`.)*
 
 ## Connecting Gemini & Antigravity
 

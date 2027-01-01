@@ -41,6 +41,7 @@ from .oauth_mcp import (
     update_milestone_record,
     upsert_document,
     verify_bearer_token,
+    verify_cf_access_jwt,
     verify_runner_token,
 )
 
@@ -71,7 +72,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(title="Relay — Agent Message Board & MCP", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Relay — Agent Message Board & MCP", version="0.2.0", lifespan=lifespan)
 
 
 # --- Pydantic Request Schemas ---
@@ -124,6 +125,9 @@ class McpSettingsPayload(BaseModel):
     allow_dcr: Optional[bool] = None
     public_url: Optional[str] = None
     passcode: Optional[str] = None
+    cf_access_enabled: Optional[bool] = None
+    cf_team_domain: Optional[str] = None
+    cf_aud: Optional[str] = None
 
 
 class McpRotatePayload(BaseModel):
@@ -525,6 +529,9 @@ def api_mcp_save_settings(payload: McpSettingsPayload, request: Request) -> Dict
                 allow_dcr=payload.allow_dcr,
                 public_url=payload.public_url,
                 passcode=payload.passcode,
+                cf_access_enabled=payload.cf_access_enabled,
+                cf_team_domain=payload.cf_team_domain,
+                cf_aud=payload.cf_aud,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -721,6 +728,9 @@ async def mcp_post_endpoint(request: Request) -> Response:
         token = _extract_bearer(request)
         session = verify_bearer_token(conn, token)
         if not session:
+            cf_jwt = (request.headers.get("cf-access-jwt-assertion") or "").strip() or token
+            session = verify_cf_access_jwt(conn, cf_jwt)
+        if not session:
             return JSONResponse(
                 content={"error": "unauthorized"},
                 status_code=401,
@@ -769,7 +779,12 @@ async def mcp_post_endpoint(request: Request) -> Response:
 def mcp_get_endpoint(request: Request) -> Response:
     with get_db() as conn:
         origin = resolve_public_origin(conn, request.headers, request.url)
-        if not verify_bearer_token(conn, _extract_bearer(request)):
+        token = _extract_bearer(request)
+        session = verify_bearer_token(conn, token)
+        if not session:
+            cf_jwt = (request.headers.get("cf-access-jwt-assertion") or "").strip() or token
+            session = verify_cf_access_jwt(conn, cf_jwt)
+        if not session:
             return JSONResponse(
                 content={"error": "unauthorized"},
                 status_code=401,

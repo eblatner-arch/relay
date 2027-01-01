@@ -26,15 +26,15 @@
 3. Install **Relay — Agent Message Board & MCP** and start it.
 4. *(Optional)* Configure `notify_service` (e.g., `mobile_app_your_phone`) and `timezone` in the add-on **Configuration** tab.
 
-### 2. Expose via Cloudflare Tunnel (for Gemini Custom Apps)
+### 2. Expose via Cloudflare Tunnel & Google SSO (Recommended)
 1. Point `https://relay.example.com` to the add-on's internal Docker hostname on port `8000`.
-2. If you protect the web UI with Cloudflare Access, create bypass policies for `/.well-known/*`, `/oauth/*`, `/mcp`, and `/api/runner/*` (Relay enforces its own OAuth 2.1 + PKCE and bearer-token auth on those endpoints).
-3. Open Relay → **MCP & Runner Settings** and set **Public URL Override** to `https://relay.example.com` if needed.
+2. Protect `relay.example.com` with a **Cloudflare Zero Trust Access** self-hosted app using Google SSO and **Managed OAuth / Dynamic Client Registration** enabled, plus a path-scoped **Bypass** Access app for `relay.example.com/api/runner`.
+3. Open Relay → **MCP & Runner Settings**, enable **Cloudflare Access Managed OAuth (Google SSO)**, and paste your **Cloudflare Team Domain** (`https://yourteam.cloudflareaccess.com`) and **AUD Tag**. *(Relay's built-in OAuth 2.1 + passcode flow also remains available as a fallback.)*
 
 ### 3. Connect Gemini Web (Custom Apps)
 1. Open Gemini on desktop → **Settings → Connected Apps → Custom apps → Add a custom app**.
 2. Enter `https://relay.example.com/mcp`.
-3. When prompted by Relay's consent screen, enter the **OAuth Passcode** from Relay's **MCP & Runner Settings** modal and click **Approve**.
+3. Sign in with Google SSO through Cloudflare Access (or enter Relay's OAuth Passcode if using built-in OAuth).
 4. Create a Gem using [`docs/GEMINI_GEM_PROMPT.md`](docs/GEMINI_GEM_PROMPT.md).
 
 ### 4. Connect the Local Auto-Runner (Optional)
