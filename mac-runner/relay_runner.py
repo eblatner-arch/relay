@@ -155,7 +155,15 @@ def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
         )
         return
 
-    sync_docs_to_repo(repo_dir, job.get("docs") or {})
+    docs = job.get("docs") or {}
+    sync_docs_to_repo(repo_dir, docs)
+
+    plan_text = str(docs.get("PLAN.md") or "")
+    combined_meta = f"{title}\n{plan_text[:1000]}".lower()
+    is_heavy = "[heavy]" in combined_meta or "[neon]" in combined_meta
+    chosen_model = str(
+        (cfg.get("heavy_milestone_model") if is_heavy else cfg.get("milestone_model")) or ""
+    ).strip()
 
     prompt = (
         f"Execute Milestone {number} ({title}) in PLAN.md. "
@@ -163,11 +171,14 @@ def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
         "run the Verification Command, and give a terse report with a Second Eyes section."
     )
     cmd = [agy_bin, "-p", prompt]
+    if chosen_model:
+        cmd.extend(["--model", chosen_model])
     if bool(cfg.get("skip_permissions", False)):
         cmd.append("--dangerously-skip-permissions")
 
     timeout = int(cfg.get("timeout_seconds", 900))
-    print(f"[relay-runner] Running milestone {slug} M{number}: {title} in {repo_dir}", flush=True)
+    model_label = chosen_model or "default"
+    print(f"[relay-runner] Running milestone {slug} M{number}: {title} in {repo_dir} (model={model_label})", flush=True)
     try:
         proc = subprocess.run(cmd, cwd=str(repo_dir), capture_output=True, text=True, timeout=timeout)
         fields = parse_report_fields(proc.stdout)
@@ -260,7 +271,8 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
         cmd.append("--dangerously-skip-permissions")
 
     timeout = int(cfg.get("timeout_seconds", 900))
-    print(f"[relay-runner] Replying to {slug} msg {msg_id} from {item.get('author')}", flush=True)
+    model_label = chat_model or "default"
+    print(f"[relay-runner] Replying to {slug} msg {msg_id} from {item.get('author')} (model={model_label})", flush=True)
     try:
         proc = subprocess.run(cmd, cwd=str(repo_dir), capture_output=True, text=True, timeout=timeout)
         if proc.returncode == 0 and (proc.stdout or "").strip():

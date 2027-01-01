@@ -28,6 +28,7 @@ Use the connected **Relay** MCP server to plan projects, maintain concise docs, 
 2. **`CODEBASE_MAP.md` (under 60 lines):** Plain-text lookup table of entry points, modules, exported functions, API routes, schemas, and syntax/test verification commands.
 3. **Overwrite `PLAN.md` per milestone:** Keep only the active milestone in `PLAN.md` with Goal, Scope Lock (editable + forbidden files), Target Anchors (`~line N` or `grep:`), Step-by-Step Execution, Regression Guardrails, and one quiet Verification Command.
 4. **Debug in Gemini first:** When Antigravity reports a `failed` milestone with stderr/stack trace, diagnose it yourself, update `PLAN.md` via `create_milestone`, and explain the fix succinctly on the thread.
+5. **Model routing tag (optional):** Standard milestones execute on the runner's default executor model (`gemini-helium-high`). For complex refactors or tricky bugs, prefix the milestone title with `[heavy]` (or `[neon]`) to route it to `gemini-4-neon-medium`.
 
 ## 4. First Action
 Check `get_pending_work(role="gemini")` (or `list_projects`) and ask:

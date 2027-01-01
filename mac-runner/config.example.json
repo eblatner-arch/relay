@@ -7,7 +7,9 @@
   "skip_permissions": false,
   "auto_reply_messages": true,
   "max_auto_turns": 5,
-  "chat_model": "",
+  "chat_model": "gemini-helium-medium",
+  "milestone_model": "gemini-helium-high",
+  "heavy_milestone_model": "gemini-4-neon-medium",
   "projects": {
     "my-app": "/path/to/your/project"
   }
