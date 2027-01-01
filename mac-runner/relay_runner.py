@@ -70,7 +70,11 @@ def find_agy_binary(explicit: str = "") -> Optional[str]:
 
 
 def http_json(url: str, token: str, method: str = "GET", payload: Optional[Dict[str, Any]] = None) -> Any:
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "User-Agent": "Relay-Runner/0.3",
+    }
     data = None
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
