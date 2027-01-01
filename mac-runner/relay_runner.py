@@ -510,7 +510,10 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
         f"{transcript}\n\n"
         "Reply concisely to the latest message from "
         f"{str(item.get('author') or 'gemini').upper()}. "
-        "You may inspect local files in this repository to give an accurate answer, "
+        "Do NOT call any MCP tools (especially Relay MCP tools) — the runner already provided the thread transcript "
+        "and will post your plain-text output straight to Relay. "
+        "If the latest message is only announcing a newly queued milestone awaiting approval, reply with a brief 1-line acknowledgement (e.g., 'Standing by for approval on Milestone N.'). "
+        "You may inspect local files in this repository if needed to answer a question, "
         "but do NOT edit files or run destructive commands — code changes happen only through approved PLAN.md milestones. "
         "Output ONLY your reply body for the thread."
     )
