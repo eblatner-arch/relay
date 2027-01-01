@@ -246,8 +246,13 @@ def test_runner_claim_and_complete(client: TestClient):
     status = client.get("/api/mcp/status").json()
     runner_headers = {"Authorization": f"Bearer {status['runner_token']}"}
 
-    # Missing auth fails
+    # Missing auth fails and rotate endpoint is not exposed under /api/runner/
     assert client.get("/api/runner/next").status_code == 401
+    assert client.post("/api/runner/rotate-token").status_code in (404, 405)
+    rotated = client.post("/api/mcp/rotate-runner-token")
+    assert rotated.status_code == 200
+    assert rotated.json()["runner_token"] != status["runner_token"]
+    runner_headers = {"Authorization": f"Bearer {rotated.json()['runner_token']}"}
 
     client.post("/api/projects", json={"slug": "alpha", "name": "Alpha"})
     client.put("/api/projects/alpha/docs/GEMINI.md", json={"content": "# GEMINI rules"})

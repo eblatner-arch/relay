@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.2.1
+- Security hardening: moved runner token rotation from `/api/runner/rotate-token` to `/api/mcp/rotate-runner-token` so it stays behind Cloudflare Access SSO and never sits under the `/api/runner` bypass path.
+
 ## 0.2.0
 - Added Cloudflare Access Managed OAuth (Google SSO) support matching Sol's RS256 JWKS verification flow (`Cf-Access-Jwt-Assertion` or bearer JWT verified against `<cf_team_domain>/cdn-cgi/access/certs`, checking `iss`, `aud`, `exp`, and `nbf`).
 - Added Cloudflare Access settings (`Enable Cloudflare Access Managed OAuth`, `Cloudflare Team Domain`, and `Cloudflare Access AUD Tag`) to the **MCP & Runner Settings** modal.

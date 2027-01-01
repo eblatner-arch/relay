@@ -498,7 +498,7 @@
 
     $("btn-rotate-runner").addEventListener("click", async () => {
       if (!confirm("Rotate the runner bearer token? Update mac-runner/config.json afterward.")) return;
-      await api("runner/rotate-token", { method: "POST" });
+      await api("mcp/rotate-runner-token", { method: "POST" });
       showToast("Runner token rotated");
       await loadSettings();
     });

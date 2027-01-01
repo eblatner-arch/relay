@@ -72,7 +72,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(title="Relay — Agent Message Board & MCP", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="Relay — Agent Message Board & MCP", version="0.2.1", lifespan=lifespan)
 
 
 # --- Pydantic Request Schemas ---
@@ -501,7 +501,7 @@ def api_runner_complete(milestone_id: int, payload: RunnerCompletePayload, reque
     return ms
 
 
-@app.post("/api/runner/rotate-token")
+@app.post("/api/mcp/rotate-runner-token")
 def api_runner_rotate_token() -> Dict[str, Any]:
     with get_db() as conn:
         token = rotate_runner_token(conn)
