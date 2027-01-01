@@ -72,7 +72,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(title="Relay — Agent Message Board & MCP", version="0.2.1", lifespan=lifespan)
+app = FastAPI(title="Relay — Agent Message Board & MCP", version="0.3.0", lifespan=lifespan)
 
 
 # --- Pydantic Request Schemas ---
@@ -117,6 +117,12 @@ class RunnerCompletePayload(BaseModel):
     report: str = ""
     second_eyes: str = ""
     commit_hash: str = ""
+
+
+class RunnerMessageReplyPayload(BaseModel):
+    body: str = Field(min_length=1)
+    author: str = "antigravity"
+    kind: str = "chat"
 
 
 class McpSettingsPayload(BaseModel):
@@ -506,6 +512,107 @@ def api_runner_rotate_token() -> Dict[str, Any]:
     with get_db() as conn:
         token = rotate_runner_token(conn)
     return {"runner_token": token}
+
+
+@app.get("/api/runner/messages/pending")
+def api_runner_messages_pending(
+    request: Request,
+    after_id: int = Query(default=0, ge=0),
+    slugs: str = Query(default=""),
+    max_auto_turns: int = Query(default=5, ge=1, le=50),
+) -> Dict[str, Any]:
+    with get_db() as conn:
+        _require_runner_auth(request, conn)
+        max_row = conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM messages").fetchone()
+        latest_id = int(max_row["max_id"]) if max_row else 0
+
+        slug_list = [s.strip().lower() for s in slugs.split(",") if s.strip()]
+        params: List[Any] = [after_id]
+        slug_clause = ""
+        if slug_list:
+            placeholders = ",".join("?" for _ in slug_list)
+            slug_clause = f"AND p.slug IN ({placeholders})"
+            params.extend(slug_list)
+
+        row = conn.execute(
+            f"""
+            SELECT m.*, p.slug AS project_slug, p.name AS project_name
+            FROM messages m
+            JOIN projects p ON p.id = m.project_id
+            WHERE m.id > ?
+              {slug_clause}
+              AND (
+                (m.author = 'gemini' AND m.kind IN ('chat', 'question'))
+                OR (
+                  m.author = 'user'
+                  AND (LOWER(m.body) LIKE '%@agy%' OR LOWER(m.body) LIKE '%@antigravity%')
+                )
+              )
+            ORDER BY m.id ASC
+            LIMIT 1
+            """,
+            params,
+        ).fetchone()
+
+        if not row:
+            return {"item": None, "latest_id": latest_id}
+
+        project_id = int(row["project_id"])
+        tail_rows = conn.execute(
+            "SELECT author FROM messages WHERE project_id = ? AND id <= ? ORDER BY id DESC LIMIT 60",
+            (project_id, row["id"]),
+        ).fetchall()
+        consecutive_agent_turns = 0
+        for tr in tail_rows:
+            a = str(tr["author"] or "")
+            if a in ("gemini", "antigravity"):
+                consecutive_agent_turns += 1
+            elif a == "user":
+                break
+
+        recent_rows = conn.execute(
+            "SELECT * FROM (SELECT * FROM messages WHERE project_id = ? AND id <= ? ORDER BY id DESC LIMIT 10) ORDER BY id ASC",
+            (project_id, row["id"]),
+        ).fetchall()
+
+        doc_rows = conn.execute(
+            "SELECT name, content FROM documents WHERE project_id = ? AND name IN ('GEMINI.md', 'CODEBASE_MAP.md', 'PLAN.md')",
+            (project_id,),
+        ).fetchall()
+        docs = {str(d["name"]): str(d["content"]) for d in doc_rows}
+
+        return {
+            "item": {
+                "message_id": int(row["id"]),
+                "project_slug": str(row["project_slug"]),
+                "project_name": str(row["project_name"]),
+                "author": str(row["author"]),
+                "body": str(row["body"]),
+                "consecutive_agent_turns": consecutive_agent_turns,
+                "loop_limit_reached": consecutive_agent_turns >= max_auto_turns,
+                "recent_messages": [dict(r) for r in recent_rows],
+                "docs": docs,
+            },
+            "latest_id": latest_id,
+        }
+
+
+@app.post("/api/runner/messages/{slug}/reply", status_code=201)
+def api_runner_message_reply(slug: str, payload: RunnerMessageReplyPayload, request: Request) -> Dict[str, Any]:
+    with get_db() as conn:
+        _require_runner_auth(request, conn)
+        proj = get_project_by_slug(conn, slug)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        msg = insert_message(
+            conn,
+            int(proj["id"]),
+            payload.author,
+            payload.body.strip(),
+            kind=payload.kind,
+        )
+    _broadcast_event("message", slug)
+    return msg
 
 
 # --- MCP Settings ---

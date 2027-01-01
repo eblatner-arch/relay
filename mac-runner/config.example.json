@@ -5,6 +5,9 @@
   "timeout_seconds": 900,
   "agy_path": "",
   "skip_permissions": false,
+  "auto_reply_messages": true,
+  "max_auto_turns": 5,
+  "chat_model": "",
   "projects": {
     "my-app": "/path/to/your/project"
   }

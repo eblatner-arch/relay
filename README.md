@@ -15,7 +15,7 @@
    - `list_milestones`, `create_milestone`, `update_milestone`
    - `get_pending_work`
 3. **Optional Home Assistant Notifications (`relay/backend/notify.py`)** — Sends push notifications when a new milestone plan is posted or when a milestone finishes (`done`/`failed`).
-4. **Zero-Dependency Local Runner (`mac-runner/relay_runner.py`)** — Python 3 stdlib-only poller that claims `approved` milestones, syncs `GEMINI.md`, `CODEBASE_MAP.md`, and `PLAN.md` into your mapped local repository, runs a fresh `agy -p` session, and posts the terse report, `Second Eyes`, and commit hash straight back to Relay.
+4. **Zero-Dependency Local Runner (`mac-runner/relay_runner.py`)** — Python 3 stdlib-only poller that claims `approved` milestones, syncs `GEMINI.md`, `CODEBASE_MAP.md`, and `PLAN.md` into your mapped local repository, runs a fresh `agy -p` session, and posts the terse report, `Second Eyes`, and commit hash straight back to Relay. Also automatically responds to new `gemini` chat/question messages (and `user` messages mentioning `@agy` / `@antigravity`) with a built-in `max_auto_turns` loop guard.
 5. **Planner Skill (`docs/relay-planner/SKILL.md`)** — Ready-to-upload Gemini Skill using Relay's MCP tools.
 
 ## Quickstart

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency local auto-runner that executes approved Relay milestones with `agy` CLI."""
+"""Zero-dependency local auto-runner that executes approved Relay milestones and replies to messages via `agy` CLI."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -28,6 +28,26 @@ def load_config(path: Path) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError("config.json must be a JSON object.")
     return data
+
+
+def state_path_for(config_path: Path) -> Path:
+    return config_path.parent / "state.json"
+
+
+def load_state(path: Path) -> Optional[Dict[str, Any]]:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def save_state(path: Path, state: Dict[str, Any]) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp.replace(path)
 
 
 def find_agy_binary(explicit: str = "") -> Optional[str]:
@@ -83,7 +103,7 @@ def sync_docs_to_repo(repo_dir: Path, docs: Dict[str, str]) -> None:
             target.write_text(content, encoding="utf-8")
 
 
-def run_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
+def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
     relay_url = str(cfg["relay_url"]).rstrip("/")
     token = str(cfg["runner_token"])
     milestone_id = int(job["milestone_id"])
@@ -131,8 +151,7 @@ def run_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
         )
         return
 
-    docs = job.get("docs") or {}
-    sync_docs_to_repo(repo_dir, docs)
+    sync_docs_to_repo(repo_dir, job.get("docs") or {})
 
     prompt = (
         f"Execute Milestone {number} ({title}) in PLAN.md. "
@@ -144,7 +163,7 @@ def run_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
         cmd.append("--dangerously-skip-permissions")
 
     timeout = int(cfg.get("timeout_seconds", 900))
-    print(f"[relay-runner] Running {slug} M{number}: {title} in {repo_dir}", flush=True)
+    print(f"[relay-runner] Running milestone {slug} M{number}: {title} in {repo_dir}", flush=True)
     try:
         proc = subprocess.run(cmd, cwd=str(repo_dir), capture_output=True, text=True, timeout=timeout)
         fields = parse_report_fields(proc.stdout)
@@ -155,7 +174,12 @@ def run_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
             report = fields["report"] or f"agy exited with code {proc.returncode}"
             if stderr_tail:
                 report = f"{report}\n\nstderr:\n{stderr_tail}"
-            payload = {"status": "failed", "report": report[:4000], "second_eyes": fields["second_eyes"], "commit_hash": fields["commit_hash"]}
+            payload = {
+                "status": "failed",
+                "report": report[:4000],
+                "second_eyes": fields["second_eyes"],
+                "commit_hash": fields["commit_hash"],
+            }
     except subprocess.TimeoutExpired:
         payload = {"status": "failed", "report": f"Timed out after {timeout}s."}
     except Exception as exc:
@@ -165,37 +189,180 @@ def run_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
     print(f"[relay-runner] Completed {slug} M{number} -> {payload['status']}", flush=True)
 
 
-def poll_once(cfg: Dict[str, Any]) -> bool:
+def _format_transcript(messages: List[Dict[str, Any]]) -> str:
+    lines: List[str] = []
+    for m in messages:
+        author = str(m.get("author") or "unknown").upper()
+        body = str(m.get("body") or "").strip()
+        lines.append(f"[{author}]: {body}")
+    return "\n\n".join(lines)
+
+
+def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_turns: int) -> None:
+    relay_url = str(cfg["relay_url"]).rstrip("/")
+    token = str(cfg["runner_token"])
+    slug = str(item["project_slug"])
+    msg_id = int(item["message_id"])
+
+    if item.get("loop_limit_reached"):
+        http_json(
+            f"{relay_url}/api/runner/messages/{slug}/reply",
+            token,
+            method="POST",
+            payload={
+                "author": "system",
+                "kind": "system",
+                "body": (
+                    f"Auto-reply paused after {max_auto_turns} consecutive agent turns "
+                    "to prevent a loop. Post a user message when you'd like to continue."
+                ),
+            },
+        )
+        print(f"[relay-runner] Loop limit reached on {slug} (msg {msg_id}); paused.", flush=True)
+        return
+
+    projects = cfg.get("projects") or {}
+    repo_raw = projects.get(slug)
+    if not repo_raw:
+        print(f"[relay-runner] Skipping msg {msg_id}: no folder mapped for '{slug}'.", flush=True)
+        return
+    repo_dir = Path(str(repo_raw)).expanduser().resolve()
+    if not repo_dir.is_dir():
+        print(f"[relay-runner] Skipping msg {msg_id}: missing dir {repo_dir}.", flush=True)
+        return
+
+    agy_bin = find_agy_binary(str(cfg.get("agy_path") or ""))
+    if not agy_bin:
+        print("[relay-runner] Could not locate `agy` CLI binary.", file=sys.stderr, flush=True)
+        return
+
+    transcript = _format_transcript(item.get("recent_messages") or [])
+    prompt = (
+        f"You are Antigravity, responding automatically on the Relay message board for project '{slug}'.\n"
+        "Recent thread transcript:\n"
+        f"{transcript}\n\n"
+        "Reply concisely to the latest message from "
+        f"{str(item.get('author') or 'gemini').upper()}. "
+        "You may inspect local files in this repository to give an accurate answer, "
+        "but do NOT edit files or run destructive commands — code changes happen only through approved PLAN.md milestones. "
+        "Output ONLY your reply body for the thread."
+    )
+
+    cmd = [agy_bin, "-p", prompt]
+    chat_model = str(cfg.get("chat_model") or "").strip()
+    if chat_model:
+        cmd.extend(["--model", chat_model])
+    if bool(cfg.get("skip_permissions", False)):
+        cmd.append("--dangerously-skip-permissions")
+
+    timeout = int(cfg.get("timeout_seconds", 900))
+    print(f"[relay-runner] Replying to {slug} msg {msg_id} from {item.get('author')}", flush=True)
+    try:
+        proc = subprocess.run(cmd, cwd=str(repo_dir), capture_output=True, text=True, timeout=timeout)
+        if proc.returncode == 0 and (proc.stdout or "").strip():
+            reply_body = proc.stdout.strip()[:4000]
+            author = "antigravity"
+            kind = "chat"
+        else:
+            stderr_tail = (proc.stderr or "").strip()[-800:]
+            reply_body = f"Auto-reply failed (exit {proc.returncode})."
+            if stderr_tail:
+                reply_body += f"\n\n```\n{stderr_tail}\n```"
+            author = "system"
+            kind = "system"
+    except subprocess.TimeoutExpired:
+        reply_body = f"Auto-reply timed out after {timeout}s."
+        author = "system"
+        kind = "system"
+    except Exception as exc:
+        reply_body = f"Auto-reply runner error: {exc}"
+        author = "system"
+        kind = "system"
+
+    http_json(
+        f"{relay_url}/api/runner/messages/{slug}/reply",
+        token,
+        method="POST",
+        payload={"author": author, "kind": kind, "body": reply_body},
+    )
+    print(f"[relay-runner] Posted reply to {slug} (msg {msg_id}).", flush=True)
+
+
+def poll_once(cfg: Dict[str, Any], state_path: Path, from_start: bool = False) -> bool:
     relay_url = str(cfg["relay_url"]).rstrip("/")
     token = str(cfg["runner_token"])
     slugs = ",".join(sorted((cfg.get("projects") or {}).keys()))
     query = f"?{urlencode({'slugs': slugs})}" if slugs else ""
+
+    # 1. Always prioritize approved milestones first
     resp = http_json(f"{relay_url}/api/runner/next{query}", token)
     job = resp.get("job")
-    if not job:
+    if job:
+        run_milestone_job(cfg, job)
+        return True
+
+    # 2. Check for new messages requiring an automatic Antigravity reply
+    if not bool(cfg.get("auto_reply_messages", True)):
         return False
-    run_job(cfg, job)
+
+    max_auto_turns = max(1, int(cfg.get("max_auto_turns", 5)))
+    state = load_state(state_path)
+    if state is None:
+        if from_start:
+            state = {"last_message_id": 0}
+            save_state(state_path, state)
+        else:
+            # First run: skip historical messages and start watching from now
+            init_resp = http_json(
+                f"{relay_url}/api/runner/messages/pending?{urlencode({'after_id': 0, 'slugs': slugs, 'max_auto_turns': max_auto_turns})}",
+                token,
+            )
+            latest_id = int(init_resp.get("latest_id") or 0)
+            state = {"last_message_id": latest_id}
+            save_state(state_path, state)
+            print(f"[relay-runner] Initialized cursor at message id {latest_id}.", flush=True)
+            return False
+
+    after_id = int(state.get("last_message_id") or 0)
+    params = {"after_id": after_id, "max_auto_turns": max_auto_turns}
+    if slugs:
+        params["slugs"] = slugs
+    msg_resp = http_json(f"{relay_url}/api/runner/messages/pending?{urlencode(params)}", token)
+    item = msg_resp.get("item")
+    if not item:
+        return False
+
+    # Advance cursor immediately so crashes/restarts never loop on the same message
+    state["last_message_id"] = int(item["message_id"])
+    save_state(state_path, state)
+    handle_pending_message(cfg, item, max_auto_turns)
     return True
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Poll Relay for approved milestones and execute them with agy.")
+    parser = argparse.ArgumentParser(description="Poll Relay for approved milestones and messages, executing via agy.")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="Path to config.json")
     parser.add_argument("--once", action="store_true", help="Poll once and exit")
+    parser.add_argument("--from-start", action="store_true", help="Process existing messages if state.json does not exist")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
+    s_path = state_path_for(args.config)
     interval = max(2, int(cfg.get("poll_interval_seconds", 10)))
 
     if args.once:
-        ran = poll_once(cfg)
-        print("[relay-runner] Ran 1 job." if ran else "[relay-runner] No approved milestones waiting.")
+        ran = poll_once(cfg, s_path, from_start=args.from_start)
+        print("[relay-runner] Handled 1 item." if ran else "[relay-runner] Nothing waiting.")
         return 0
 
-    print(f"[relay-runner] Polling {cfg['relay_url']} every {interval}s…", flush=True)
+    print(
+        f"[relay-runner] Polling {cfg['relay_url']} every {interval}s "
+        f"(auto_reply_messages={cfg.get('auto_reply_messages', True)}, max_auto_turns={cfg.get('max_auto_turns', 5)})…",
+        flush=True,
+    )
     while True:
         try:
-            poll_once(cfg)
+            poll_once(cfg, s_path, from_start=args.from_start)
         except (HTTPError, URLError, TimeoutError, OSError) as exc:
             print(f"[relay-runner] Poll error: {exc}", file=sys.stderr, flush=True)
         except KeyboardInterrupt:

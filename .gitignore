@@ -6,6 +6,7 @@ __pycache__/
 *.db-shm
 .relay_key
 mac-runner/config.json
+mac-runner/state.json
 .env
 .DS_Store
 data/

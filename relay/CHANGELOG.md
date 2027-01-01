@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+- Added runner message-monitoring endpoints (`GET /api/runner/messages/pending` and `POST /api/runner/messages/{slug}/reply`) so `mac-runner/relay_runner.py` can automatically respond to new `gemini` chat/question messages and `user` messages mentioning `@agy` or `@antigravity`.
+- Added built-in infinite-loop circuit breaker (`max_auto_turns`, default `5` consecutive agent turns before pausing for user input).
+- Upgraded `mac-runner/relay_runner.py` with `state.json` cursor tracking (starts from latest message on first run to avoid replying to history), optional `chat_model`, and automatic milestone + message handling.
+
 ## 0.2.1
 - Security hardening: moved runner token rotation from `/api/runner/rotate-token` to `/api/mcp/rotate-runner-token` so it stays behind Cloudflare Access SSO and never sits under the `/api/runner` bypass path.
 

@@ -336,3 +336,55 @@ def test_cf_access_jwt_verification(client: TestClient, monkeypatch: pytest.Monk
     expired = sign_jwt({"iss": team_domain, "aud": [aud_tag], "exp": now - 600})
     assert client.post("/mcp", headers={"Cf-Access-Jwt-Assertion": expired}, json={"jsonrpc": "2.0", "id": 3, "method": "ping"}).status_code == 401
 
+
+def test_runner_message_monitoring_and_loop_guard(client: TestClient):
+    status = client.get("/api/mcp/status").json()
+    runner_headers = {"Authorization": f"Bearer {status['runner_token']}"}
+
+    # Missing auth fails
+    assert client.get("/api/runner/messages/pending").status_code == 401
+
+    client.post("/api/projects", json={"slug": "chat-proj", "name": "Chat Project"})
+
+    # User message WITHOUT @agy/@antigravity should NOT trigger
+    client.post("/api/projects/chat-proj/messages", json={"author": "user", "body": "Just a note."})
+    resp = client.get("/api/runner/messages/pending?after_id=0&slugs=chat-proj", headers=runner_headers)
+    assert resp.status_code == 200
+    assert resp.json()["item"] is None
+
+    # User message WITH @agy SHOULD trigger
+    u_msg = client.post("/api/projects/chat-proj/messages", json={"author": "user", "body": "Hey @agy check this"}).json()
+    item = client.get(f"/api/runner/messages/pending?after_id=0&slugs=chat-proj&max_auto_turns=2", headers=runner_headers).json()["item"]
+    assert item is not None
+    assert item["message_id"] == u_msg["id"]
+    assert item["loop_limit_reached"] is False
+
+    # Reply via runner endpoint
+    rep = client.post(
+        "/api/runner/messages/chat-proj/reply",
+        headers=runner_headers,
+        json={"author": "antigravity", "body": "On it!"},
+    )
+    assert rep.status_code == 201
+    rep_id = rep.json()["id"]
+
+    # Gemini plan message (kind=plan) should NOT trigger chat auto-reply
+    plan_ms = client.post(
+        "/api/projects/chat-proj/milestones",
+        json={"number": "1", "title": "Build", "plan_markdown": "# Plan", "created_by": "gemini"},
+    )
+    assert plan_ms.status_code == 201
+    assert client.get(f"/api/runner/messages/pending?after_id={rep_id}&slugs=chat-proj", headers=runner_headers).json()["item"] is None
+
+    # Gemini chat message SHOULD trigger, and with consecutive agent turns >= max_auto_turns (2), loop_limit_reached is True
+    g_msg = client.post("/api/projects/chat-proj/messages", json={"author": "gemini", "body": "Ready for step 2?"}).json()
+    loop_item = client.get(
+        f"/api/runner/messages/pending?after_id={rep_id}&slugs=chat-proj&max_auto_turns=2",
+        headers=runner_headers,
+    ).json()["item"]
+    assert loop_item is not None
+    assert loop_item["message_id"] == g_msg["id"]
+    assert loop_item["consecutive_agent_turns"] >= 2
+    assert loop_item["loop_limit_reached"] is True
+
+
