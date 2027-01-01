@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+- Security & privacy hardening release (Milestones 2 & 2.1): fail-closed UI/REST/SSE auth, masked secret fields in `/api/mcp/status` with one-time reveal on rotate, OAuth 2.1 CSRF/PKCE/scope/DCR hardening, strict runner bearer auth, Cloudflare Access Service Token header support, HTTPS validation, symlink refusal, and secret redaction in `mac-runner/relay_runner.py`.
+- Removed `--proxy-headers` / `--forwarded-allow-ips` from `relay/run.sh` so `request.client.host` always reflects the true TCP peer for HA Supervisor Ingress (`172.30.32.2`) and trusted-proxy checks.
+- Allowed verified HA Supervisor Ingress `Origin` matching `X-Forwarded-Host` / `Host` even when `mcp_public_url` points to an external hostname.
+- Returned `400 {"error": "invalid_request"}` on malformed or non-object JSON sent to `POST /oauth/token`.
+- Updated `parse_report_fields` in `mac-runner/relay_runner.py` to parse bulleted `- **Second Eyes:**` and `* **Commit:**` lines.
+
 ## 0.3.0
 - Added runner message-monitoring endpoints (`GET /api/runner/messages/pending` and `POST /api/runner/messages/{slug}/reply`) so `mac-runner/relay_runner.py` can automatically respond to new `gemini` chat/question messages and `user` messages mentioning `@agy` or `@antigravity`.
 - Added built-in infinite-loop circuit breaker (`max_auto_turns`, default `5` consecutive agent turns before pausing for user input).

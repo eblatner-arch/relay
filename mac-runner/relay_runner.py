@@ -163,12 +163,12 @@ def http_json(
 def parse_report_fields(stdout: str) -> Dict[str, str]:
     text = (stdout or "").strip()
     second_eyes = ""
-    se_match = re.search(r"(?im)^[*#\s]*second\s+eyes[*:\s]*(.+)$", text)
+    se_match = re.search(r"(?im)^[\s\-*#]*second\s+eyes[*:\s]*(.+)$", text)
     if se_match:
         second_eyes = se_match.group(1).strip()
 
     commit_hash = ""
-    commit_match = re.search(r"(?im)^[*#\s]*commit(?:\s+hash)?[*:\s`]*([0-9a-f]{7,40})\b", text)
+    commit_match = re.search(r"(?im)^[\s\-*#]*commit(?:\s+hash)?[*:\s`]*([0-9a-f]{7,40})\b", text)
     if commit_match:
         commit_hash = commit_match.group(1).strip()
 

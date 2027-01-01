@@ -83,7 +83,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(title="Relay — Agent Message Board & MCP", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="Relay — Agent Message Board & MCP", version="0.3.1", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -222,7 +222,7 @@ def _extract_client_ip(request: Request) -> str:
     return peer
 
 
-def _verify_same_origin(request: Request, conn: Any) -> None:
+def _verify_same_origin(request: Request, conn: Any, *, is_ha_ingress: bool = False) -> None:
     if request.method.upper() not in _STATE_CHANGING_METHODS:
         return
     origin_hdr = (request.headers.get("origin") or "").strip()
@@ -238,6 +238,16 @@ def _verify_same_origin(request: Request, conn: Any) -> None:
     public_origin = resolve_public_origin(conn, request.headers, request.url).strip().rstrip("/").lower()
     if public_origin:
         allowed_origins.add(public_origin)
+    if is_ha_ingress:
+        xf_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
+        xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        for host in (xf_host, req_host):
+            if not host:
+                continue
+            if xf_proto in ("http", "https"):
+                allowed_origins.add(f"{xf_proto}://{host}")
+            allowed_origins.add(f"http://{host}")
+            allowed_origins.add(f"https://{host}")
     norm_origin = f"{parsed_origin.scheme.lower()}://{parsed_origin.netloc.lower()}"
     if norm_origin not in allowed_origins:
         raise HTTPException(status_code=403, detail="Cross-origin request rejected.")
@@ -257,10 +267,11 @@ def _require_ui_auth(request: Request, conn: Any) -> None:
         (request.headers.get("cf-connecting-ip") or "").strip()
         or (request.headers.get("x-forwarded-for") or "").strip()
     )
+    is_ha_ingress = peer == _HA_SUPERVISOR_IP and bool(request.headers.get("x-ingress-path"))
     authenticated = False
     if peer in _LOOPBACK_HOSTS and not has_forwarded:
         authenticated = True
-    elif peer == _HA_SUPERVISOR_IP and bool(request.headers.get("x-ingress-path")):
+    elif is_ha_ingress:
         authenticated = True
     else:
         token = _extract_bearer(request)
@@ -272,7 +283,7 @@ def _require_ui_auth(request: Request, conn: Any) -> None:
                 authenticated = True
     if not authenticated:
         raise HTTPException(status_code=401, detail="Authentication required.")
-    _verify_same_origin(request, conn)
+    _verify_same_origin(request, conn, is_ha_ingress=is_ha_ingress)
 
 
 def _flush_notifications(notifications: List[Tuple[str, str, str]]) -> None:
@@ -973,7 +984,12 @@ async def oauth_authorize_post(request: Request) -> Response:
 async def oauth_token_endpoint(request: Request) -> JSONResponse:
     ctype = (request.headers.get("content-type") or "").lower()
     if "application/json" in ctype:
-        data = await request.json()
+        try:
+            data = await request.json()
+        except Exception:
+            return JSONResponse(content={"error": "invalid_request"}, status_code=400)
+        if not isinstance(data, dict):
+            return JSONResponse(content={"error": "invalid_request"}, status_code=400)
     else:
         form = await request.form()
         data = dict(form)

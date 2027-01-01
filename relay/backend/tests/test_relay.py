@@ -771,3 +771,72 @@ def test_f07_f14_runner_security_helpers(tmp_path: Path):
     assert "[REDACTED]" in redacted
 
 
+def test_m21_ha_ingress_origin_allowed_with_external_public_url(client: TestClient):
+    res = client.put(
+        "/api/mcp/settings",
+        json={"public_url": "https://relay.example.com"},
+    )
+    assert res.status_code == 200
+
+    with TestClient(main.app, client=("172.30.32.2", 50000)) as ingress_client:
+        r = ingress_client.post(
+            "/api/projects",
+            headers={
+                "X-Ingress-Path": "/api/hassio_ingress/testtoken",
+                "X-Forwarded-Host": "192.168.1.51:8123",
+                "Origin": "http://192.168.1.51:8123",
+            },
+            json={"slug": "ingress-ok", "name": "Ingress OK"},
+        )
+        assert r.status_code == 201
+
+        # Foreign Origin still rejected even on verified HA Ingress
+        bad = ingress_client.post(
+            "/api/projects",
+            headers={
+                "X-Ingress-Path": "/api/hassio_ingress/testtoken",
+                "X-Forwarded-Host": "192.168.1.51:8123",
+                "Origin": "https://evil.example.net",
+            },
+            json={"slug": "ingress-bad", "name": "Ingress Bad"},
+        )
+        assert bad.status_code == 403
+
+
+def test_m21_oauth_token_malformed_json_returns_400(client: TestClient):
+    r_bad = client.post(
+        "/oauth/token",
+        content="{bad json",
+        headers={"Content-Type": "application/json"},
+    )
+    assert r_bad.status_code == 400
+    assert r_bad.json() == {"error": "invalid_request"}
+
+    r_list = client.post(
+        "/oauth/token",
+        content="[]",
+        headers={"Content-Type": "application/json"},
+    )
+    assert r_list.status_code == 400
+    assert r_list.json() == {"error": "invalid_request"}
+
+
+def test_m21_parse_report_fields_bullets():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("relay_runner", Path("mac-runner/relay_runner.py"))
+    runner = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(runner)
+
+    sample = (
+        "Done!\n"
+        "- **Second Eyes:** Check edge case on empty input\n"
+        "* **Commit:** `abc1234def567`\n"
+    )
+    parsed = runner.parse_report_fields(sample)
+    assert parsed["second_eyes"] == "Check edge case on empty input"
+    assert parsed["commit_hash"] == "abc1234def567"
+
+
+

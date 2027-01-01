@@ -11,4 +11,4 @@ if [ -f /data/options.json ]; then
 fi
 
 echo "[Relay] Starting Agent Message Board & MCP on 0.0.0.0:8000 (DB: ${DATABASE_PATH:-/data/relay.db})"
-exec uvicorn relay.backend.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips="${FORWARDED_ALLOW_IPS:-127.0.0.1,172.30.32.0/23}"
+exec uvicorn relay.backend.main:app --host 0.0.0.0 --port 8000
