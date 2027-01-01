@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ipaddress
 import json
+import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional, Set
-from urllib.parse import urlencode
+from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlencode, urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
@@ -17,10 +19,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .db import get_db, init_db
+from .notify import send_ha_notification
 from .oauth_mcp import (
+    RateLimitError,
     VALID_MILESTONE_STATUSES,
     build_authorization_server_metadata,
     build_protected_resource_metadata,
+    consume_consent_csrf_token,
     create_authorization_code,
     create_milestone_record,
     ensure_mcp_credentials,
@@ -30,6 +35,8 @@ from .oauth_mcp import (
     handle_mcp_rpc,
     insert_message,
     is_valid_client_redirect,
+    issue_consent_csrf_token,
+    normalize_scope,
     normalize_slug,
     register_dynamic_client,
     render_consent_page,
@@ -46,6 +53,10 @@ from .oauth_mcp import (
 )
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+MAX_SSE_CLIENTS = 32
+_HA_SUPERVISOR_IP = "172.30.32.2"
+_STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "testclient"}
 
 # --- Lightweight SSE Broadcaster ---
 
@@ -75,65 +86,84 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="Relay — Agent Message Board & MCP", version="0.3.0", lifespan=lifespan)
 
 
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next: Any) -> Response:
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    path = request.url.path
+    if path.startswith("/api/mcp/") or path == "/oauth/token":
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    elif path == "/oauth/authorize":
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+        )
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    return response
+
+
 # --- Pydantic Request Schemas ---
 
 
 class ProjectCreatePayload(BaseModel):
-    slug: str
-    name: str
-    description: str = ""
+    slug: str = Field(max_length=80)
+    name: str = Field(max_length=120)
+    description: str = Field(default="", max_length=1000)
 
 
 class MessageCreatePayload(BaseModel):
-    author: str = "user"
-    body: str = Field(min_length=1)
-    kind: str = "chat"
+    author: str = Field(default="user", max_length=32)
+    body: str = Field(min_length=1, max_length=50_000)
+    kind: str = Field(default="chat", max_length=32)
     milestone_id: Optional[int] = None
 
 
 class DocPutPayload(BaseModel):
-    content: str = ""
-    updated_by: str = "user"
+    content: str = Field(default="", max_length=512_000)
+    updated_by: str = Field(default="user", max_length=32)
 
 
 class MilestoneCreatePayload(BaseModel):
-    number: str
-    title: str
-    plan_markdown: str = ""
+    number: str = Field(max_length=32)
+    title: str = Field(max_length=200)
+    plan_markdown: str = Field(default="", max_length=512_000)
     auto_approve: bool = False
-    created_by: str = "user"
+    created_by: str = Field(default="user", max_length=32)
 
 
 class MilestonePatchPayload(BaseModel):
-    status: Optional[str] = None
-    report: Optional[str] = None
-    second_eyes: Optional[str] = None
-    commit_hash: Optional[str] = None
-    author: str = "user"
+    status: Optional[str] = Field(default=None, max_length=32)
+    report: Optional[str] = Field(default=None, max_length=50_000)
+    second_eyes: Optional[str] = Field(default=None, max_length=10_000)
+    commit_hash: Optional[str] = Field(default=None, max_length=64)
+    author: str = Field(default="user", max_length=32)
 
 
 class RunnerCompletePayload(BaseModel):
-    status: str = "done"
-    report: str = ""
-    second_eyes: str = ""
-    commit_hash: str = ""
+    status: str = Field(default="done", max_length=32)
+    report: str = Field(default="", max_length=50_000)
+    second_eyes: str = Field(default="", max_length=10_000)
+    commit_hash: str = Field(default="", max_length=64)
 
 
 class RunnerMessageReplyPayload(BaseModel):
-    body: str = Field(min_length=1)
-    author: str = "antigravity"
-    kind: str = "chat"
+    body: str = Field(min_length=1, max_length=50_000)
+    author: str = Field(default="antigravity", max_length=32)
+    kind: str = Field(default="chat", max_length=32)
 
 
 class McpSettingsPayload(BaseModel):
     enabled: Optional[bool] = None
     allow_writes: Optional[bool] = None
     allow_dcr: Optional[bool] = None
-    public_url: Optional[str] = None
-    passcode: Optional[str] = None
+    public_url: Optional[str] = Field(default=None, max_length=512)
+    passcode: Optional[str] = Field(default=None, max_length=128)
     cf_access_enabled: Optional[bool] = None
-    cf_team_domain: Optional[str] = None
-    cf_aud: Optional[str] = None
+    cf_team_domain: Optional[str] = Field(default=None, max_length=256)
+    cf_aud: Optional[str] = Field(default=None, max_length=256)
 
 
 class McpRotatePayload(BaseModel):
@@ -141,7 +171,7 @@ class McpRotatePayload(BaseModel):
 
 
 class McpRevokePayload(BaseModel):
-    session_id: Optional[str] = None
+    session_id: Optional[str] = Field(default=None, max_length=64)
 
 
 # --- Helpers ---
@@ -154,13 +184,100 @@ def _extract_bearer(request: Request) -> str:
     return ""
 
 
-def _require_runner_auth(request: Request, conn: Any) -> None:
-    """Require runner bearer token unless the request comes directly through HA Ingress."""
-    if request.headers.get("x-ingress-path"):
+def _trusted_proxy_networks() -> List[Any]:
+    raw = os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1,::1,172.30.32.0/23")
+    nets: List[Any] = []
+    for item in raw.split(","):
+        token = item.strip()
+        if not token or token == "*":
+            continue
+        try:
+            nets.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            continue
+    return nets
+
+
+def _is_trusted_proxy(host: str) -> bool:
+    if not host:
+        return False
+    if host in ("127.0.0.1", "::1"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(ip in net for net in _trusted_proxy_networks())
+
+
+def _extract_client_ip(request: Request) -> str:
+    peer = request.client.host if request.client else "global"
+    if _is_trusted_proxy(peer):
+        cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+        if cf_ip:
+            return cf_ip
+        xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if xff:
+            return xff
+    return peer
+
+
+def _verify_same_origin(request: Request, conn: Any) -> None:
+    if request.method.upper() not in _STATE_CHANGING_METHODS:
         return
+    origin_hdr = (request.headers.get("origin") or "").strip()
+    if not origin_hdr:
+        return
+    parsed_origin = urlparse(origin_hdr)
+    if parsed_origin.scheme not in ("http", "https") or not parsed_origin.netloc:
+        raise HTTPException(status_code=403, detail="Cross-origin request rejected.")
+    allowed_origins = set()
+    req_host = (request.headers.get("host") or request.url.netloc or "").strip().lower()
+    if req_host:
+        allowed_origins.add(f"{request.url.scheme.lower()}://{req_host}")
+    public_origin = resolve_public_origin(conn, request.headers, request.url).strip().rstrip("/").lower()
+    if public_origin:
+        allowed_origins.add(public_origin)
+    norm_origin = f"{parsed_origin.scheme.lower()}://{parsed_origin.netloc.lower()}"
+    if norm_origin not in allowed_origins:
+        raise HTTPException(status_code=403, detail="Cross-origin request rejected.")
+
+
+def _require_runner_auth(request: Request, conn: Any) -> None:
+    """Strictly require a valid runner bearer token on all /api/runner/* routes."""
     token = _extract_bearer(request)
     if not verify_runner_token(conn, token):
         raise HTTPException(status_code=401, detail="Invalid or missing runner bearer token.")
+
+
+def _require_ui_auth(request: Request, conn: Any) -> None:
+    """Protect UI/REST/SSE/admin /api/* routes with loopback, HA Ingress, bearer token, or CF Access JWT."""
+    peer = request.client.host if request.client else ""
+    has_forwarded = bool(
+        (request.headers.get("cf-connecting-ip") or "").strip()
+        or (request.headers.get("x-forwarded-for") or "").strip()
+    )
+    authenticated = False
+    if peer in _LOOPBACK_HOSTS and not has_forwarded:
+        authenticated = True
+    elif peer == _HA_SUPERVISOR_IP and bool(request.headers.get("x-ingress-path")):
+        authenticated = True
+    else:
+        token = _extract_bearer(request)
+        if token and verify_bearer_token(conn, token):
+            authenticated = True
+        else:
+            cf_jwt = (request.headers.get("cf-access-jwt-assertion") or "").strip()
+            if cf_jwt and verify_cf_access_jwt(conn, cf_jwt):
+                authenticated = True
+    if not authenticated:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    _verify_same_origin(request, conn)
+
+
+def _flush_notifications(notifications: List[Tuple[str, str, str]]) -> None:
+    for event, title, message in notifications:
+        send_ha_notification(event, title, message)
 
 
 # --- Health & Live Events ---
@@ -173,6 +290,10 @@ def api_health() -> Dict[str, Any]:
 
 @app.get("/api/events")
 async def api_events(request: Request) -> StreamingResponse:
+    with get_db() as conn:
+        _require_ui_auth(request, conn)
+    if len(_SSE_CLIENTS) >= MAX_SSE_CLIENTS:
+        raise HTTPException(status_code=429, detail="Too many active event streams.")
     queue: asyncio.Queue[str] = asyncio.Queue(maxsize=32)
     _SSE_CLIENTS.add(queue)
 
@@ -201,8 +322,9 @@ async def api_events(request: Request) -> StreamingResponse:
 
 
 @app.get("/api/projects")
-def api_list_projects() -> List[Dict[str, Any]]:
+def api_list_projects(request: Request) -> List[Dict[str, Any]]:
     with get_db() as conn:
+        _require_ui_auth(request, conn)
         rows = conn.execute(
             """
             SELECT p.*,
@@ -219,8 +341,9 @@ def api_list_projects() -> List[Dict[str, Any]]:
 
 
 @app.post("/api/projects", status_code=201)
-def api_create_project(payload: ProjectCreatePayload) -> Dict[str, Any]:
+def api_create_project(payload: ProjectCreatePayload, request: Request) -> Dict[str, Any]:
     with get_db() as conn:
+        _require_ui_auth(request, conn)
         try:
             slug = normalize_slug(payload.slug)
         except ValueError as exc:
@@ -237,8 +360,9 @@ def api_create_project(payload: ProjectCreatePayload) -> Dict[str, Any]:
 
 
 @app.delete("/api/projects/{slug}")
-def api_delete_project(slug: str) -> Dict[str, Any]:
+def api_delete_project(slug: str, request: Request) -> Dict[str, Any]:
     with get_db() as conn:
+        _require_ui_auth(request, conn)
         proj = get_project_by_slug(conn, slug)
         if not proj:
             raise HTTPException(status_code=404, detail="Project not found.")
@@ -251,8 +375,9 @@ def api_delete_project(slug: str) -> Dict[str, Any]:
 
 
 @app.get("/api/projects/{slug}/messages")
-def api_list_messages(slug: str, limit: int = Query(default=100, ge=1, le=500)) -> List[Dict[str, Any]]:
+def api_list_messages(slug: str, request: Request, limit: int = Query(default=100, ge=1, le=500)) -> List[Dict[str, Any]]:
     with get_db() as conn:
+        _require_ui_auth(request, conn)
         proj = get_project_by_slug(conn, slug)
         if not proj:
             raise HTTPException(status_code=404, detail="Project not found.")
@@ -264,8 +389,9 @@ def api_list_messages(slug: str, limit: int = Query(default=100, ge=1, le=500)) 
 
 
 @app.post("/api/projects/{slug}/messages", status_code=201)
-def api_create_message(slug: str, payload: MessageCreatePayload) -> Dict[str, Any]:
+def api_create_message(slug: str, payload: MessageCreatePayload, request: Request) -> Dict[str, Any]:
     with get_db() as conn:
+        _require_ui_auth(request, conn)
         proj = get_project_by_slug(conn, slug)
         if not proj:
             raise HTTPException(status_code=404, detail="Project not found.")
@@ -285,8 +411,9 @@ def api_create_message(slug: str, payload: MessageCreatePayload) -> Dict[str, An
 
 
 @app.get("/api/projects/{slug}/docs")
-def api_list_docs(slug: str) -> List[Dict[str, Any]]:
+def api_list_docs(slug: str, request: Request) -> List[Dict[str, Any]]:
     with get_db() as conn:
+        _require_ui_auth(request, conn)
         proj = get_project_by_slug(conn, slug)
         if not proj:
             raise HTTPException(status_code=404, detail="Project not found.")
@@ -298,8 +425,9 @@ def api_list_docs(slug: str) -> List[Dict[str, Any]]:
 
 
 @app.get("/api/projects/{slug}/docs/{doc_name}")
-def api_get_doc(slug: str, doc_name: str) -> Dict[str, Any]:
+def api_get_doc(slug: str, doc_name: str, request: Request) -> Dict[str, Any]:
     with get_db() as conn:
+        _require_ui_auth(request, conn)
         proj = get_project_by_slug(conn, slug)
         if not proj:
             raise HTTPException(status_code=404, detail="Project not found.")
@@ -313,8 +441,9 @@ def api_get_doc(slug: str, doc_name: str) -> Dict[str, Any]:
 
 
 @app.put("/api/projects/{slug}/docs/{doc_name}")
-def api_put_doc(slug: str, doc_name: str, payload: DocPutPayload) -> Dict[str, Any]:
+def api_put_doc(slug: str, doc_name: str, payload: DocPutPayload, request: Request) -> Dict[str, Any]:
     with get_db() as conn:
+        _require_ui_auth(request, conn)
         proj = get_project_by_slug(conn, slug)
         if not proj:
             raise HTTPException(status_code=404, detail="Project not found.")
@@ -330,8 +459,9 @@ def api_put_doc(slug: str, doc_name: str, payload: DocPutPayload) -> Dict[str, A
 
 
 @app.get("/api/projects/{slug}/milestones")
-def api_list_milestones(slug: str, status: Optional[str] = None) -> List[Dict[str, Any]]:
+def api_list_milestones(slug: str, request: Request, status: Optional[str] = None) -> List[Dict[str, Any]]:
     with get_db() as conn:
+        _require_ui_auth(request, conn)
         proj = get_project_by_slug(conn, slug)
         if not proj:
             raise HTTPException(status_code=404, detail="Project not found.")
@@ -351,8 +481,10 @@ def api_list_milestones(slug: str, status: Optional[str] = None) -> List[Dict[st
 
 
 @app.post("/api/projects/{slug}/milestones", status_code=201)
-def api_create_milestone(slug: str, payload: MilestoneCreatePayload) -> Dict[str, Any]:
+def api_create_milestone(slug: str, payload: MilestoneCreatePayload, request: Request) -> Dict[str, Any]:
+    notifications: List[Tuple[str, str, str]] = []
     with get_db() as conn:
+        _require_ui_auth(request, conn)
         proj = get_project_by_slug(conn, slug)
         if not proj:
             raise HTTPException(status_code=404, detail="Project not found.")
@@ -364,14 +496,18 @@ def api_create_milestone(slug: str, payload: MilestoneCreatePayload) -> Dict[str
             plan_markdown=payload.plan_markdown,
             auto_approve=payload.auto_approve,
             created_by=payload.created_by,
+            on_notify=lambda e, t, m: notifications.append((e, t, m)),
         )
+    _flush_notifications(notifications)
     _broadcast_event("milestone", slug)
     return ms
 
 
 @app.patch("/api/milestones/{milestone_id}")
-def api_patch_milestone(milestone_id: int, payload: MilestonePatchPayload) -> Dict[str, Any]:
+def api_patch_milestone(milestone_id: int, payload: MilestonePatchPayload, request: Request) -> Dict[str, Any]:
+    notifications: List[Tuple[str, str, str]] = []
     with get_db() as conn:
+        _require_ui_auth(request, conn)
         try:
             ms, slug = update_milestone_record(
                 conn,
@@ -381,18 +517,21 @@ def api_patch_milestone(milestone_id: int, payload: MilestonePatchPayload) -> Di
                 second_eyes=payload.second_eyes,
                 commit_hash=payload.commit_hash,
                 author=payload.author,
+                on_notify=lambda e, t, m: notifications.append((e, t, m)),
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _flush_notifications(notifications)
     _broadcast_event("milestone", slug)
     return ms
 
 
 @app.post("/api/milestones/{milestone_id}/approve")
-def api_approve_milestone(milestone_id: int) -> Dict[str, Any]:
+def api_approve_milestone(milestone_id: int, request: Request) -> Dict[str, Any]:
     with get_db() as conn:
+        _require_ui_auth(request, conn)
         try:
             ms, slug = update_milestone_record(conn, milestone_id, status="approved", author="user", post_thread_update=False)
             insert_message(
@@ -486,6 +625,7 @@ def api_runner_next(request: Request, slugs: str = Query(default="")) -> Dict[st
 
 @app.post("/api/runner/complete/{milestone_id}")
 def api_runner_complete(milestone_id: int, payload: RunnerCompletePayload, request: Request) -> Dict[str, Any]:
+    notifications: List[Tuple[str, str, str]] = []
     with get_db() as conn:
         _require_runner_auth(request, conn)
         status = payload.status.strip().lower()
@@ -500,18 +640,21 @@ def api_runner_complete(milestone_id: int, payload: RunnerCompletePayload, reque
                 second_eyes=payload.second_eyes,
                 commit_hash=payload.commit_hash,
                 author="antigravity",
+                on_notify=lambda e, t, m: notifications.append((e, t, m)),
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+    _flush_notifications(notifications)
     _broadcast_event("milestone", slug)
     return ms
 
 
 @app.post("/api/mcp/rotate-runner-token")
-def api_runner_rotate_token() -> Dict[str, Any]:
+def api_runner_rotate_token(request: Request) -> Dict[str, Any]:
     with get_db() as conn:
+        _require_ui_auth(request, conn)
         token = rotate_runner_token(conn)
-    return {"runner_token": token}
+    return {"runner_token": token, "secrets_revealed": ["runner_token"]}
 
 
 @app.get("/api/runner/messages/pending")
@@ -621,13 +764,15 @@ def api_runner_message_reply(slug: str, payload: RunnerMessageReplyPayload, requ
 @app.get("/api/mcp/status")
 def api_mcp_status(request: Request) -> Dict[str, Any]:
     with get_db() as conn:
+        _require_ui_auth(request, conn)
         origin = resolve_public_origin(conn, request.headers, request.url)
-        return get_mcp_status(conn, request_origin=origin)
+        return get_mcp_status(conn, request_origin=origin, include_secrets=False)
 
 
 @app.put("/api/mcp/settings")
 def api_mcp_save_settings(payload: McpSettingsPayload, request: Request) -> Dict[str, Any]:
     with get_db() as conn:
+        _require_ui_auth(request, conn)
         try:
             save_mcp_settings(
                 conn,
@@ -643,23 +788,37 @@ def api_mcp_save_settings(payload: McpSettingsPayload, request: Request) -> Dict
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         origin = resolve_public_origin(conn, request.headers, request.url)
-        return get_mcp_status(conn, request_origin=origin)
+        status = get_mcp_status(conn, request_origin=origin, include_secrets=False)
+        if payload.passcode and payload.passcode.strip():
+            status["passcode"] = payload.passcode.strip()
+            status["secrets_revealed"] = ["passcode"]
+        return status
 
 
 @app.post("/api/mcp/rotate-credentials")
 def api_mcp_rotate_credentials(payload: McpRotatePayload, request: Request) -> Dict[str, Any]:
     with get_db() as conn:
-        rotate_mcp_credentials(conn, rotate_passcode=payload.rotate_passcode)
+        _require_ui_auth(request, conn)
+        rotated = rotate_mcp_credentials(conn, rotate_passcode=payload.rotate_passcode)
         origin = resolve_public_origin(conn, request.headers, request.url)
-        return get_mcp_status(conn, request_origin=origin)
+        status = get_mcp_status(conn, request_origin=origin, include_secrets=False)
+        status["client_id"] = rotated["client_id"]
+        status["client_secret"] = rotated["client_secret"]
+        revealed = ["client_secret"]
+        if payload.rotate_passcode:
+            status["passcode"] = rotated["passcode"]
+            revealed.append("passcode")
+        status["secrets_revealed"] = revealed
+        return status
 
 
 @app.post("/api/mcp/revoke")
 def api_mcp_revoke(payload: McpRevokePayload, request: Request) -> Dict[str, Any]:
     with get_db() as conn:
+        _require_ui_auth(request, conn)
         revoked = revoke_mcp_tokens(conn, session_id=payload.session_id)
         origin = resolve_public_origin(conn, request.headers, request.url)
-        status = get_mcp_status(conn, request_origin=origin)
+        status = get_mcp_status(conn, request_origin=origin, include_secrets=False)
         return {"revoked": revoked, **status}
 
 
@@ -687,10 +846,13 @@ async def oauth_dynamic_register(request: Request) -> JSONResponse:
         body = await request.json()
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Invalid JSON body.") from exc
+    client_ip = _extract_client_ip(request)
     with get_db() as conn:
         try:
-            reg = register_dynamic_client(conn, body if isinstance(body, dict) else {})
+            reg = register_dynamic_client(conn, body if isinstance(body, dict) else {}, client_ip=client_ip)
             return JSONResponse(content=reg, status_code=201)
+        except RateLimitError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
@@ -709,6 +871,8 @@ def oauth_authorize_get(
 ) -> HTMLResponse:
     if response_type != "code":
         raise HTTPException(status_code=400, detail="Unsupported response_type (expected 'code').")
+    if not code_challenge or code_challenge_method != "S256":
+        raise HTTPException(status_code=400, detail="PKCE S256 code_challenge is required.")
     with get_db() as conn:
         status = get_mcp_status(conn)
         if not status["enabled"]:
@@ -716,15 +880,17 @@ def oauth_authorize_get(
         ok, info = is_valid_client_redirect(conn, client_id, redirect_uri)
         if not ok:
             raise HTTPException(status_code=400, detail=info)
+        csrf_token = issue_consent_csrf_token()
         return HTMLResponse(
             render_consent_page(
                 client_id=client_id,
                 client_name=info,
                 redirect_uri=redirect_uri,
                 state=state,
-                scope=scope,
+                scope=normalize_scope(scope),
                 code_challenge=code_challenge,
                 code_challenge_method=code_challenge_method,
+                csrf_token=csrf_token,
             )
         )
 
@@ -736,24 +902,41 @@ async def oauth_authorize_post(request: Request) -> Response:
     client_id = str(form.get("client_id") or "")
     redirect_uri = str(form.get("redirect_uri") or "")
     state = str(form.get("state") or "")
-    scope = str(form.get("scope") or "relay:read relay:write")
+    scope = normalize_scope(str(form.get("scope") or "relay:read relay:write"))
     code_challenge = str(form.get("code_challenge") or "")
     code_challenge_method = str(form.get("code_challenge_method") or "S256")
+    csrf_token = str(form.get("csrf_token") or "")
     passcode = str(form.get("passcode") or "")
 
-    sep = "&" if "?" in redirect_uri else "?"
-    if decision != "approve":
-        params = {"error": "access_denied"}
-        if state:
-            params["state"] = state
-        return RedirectResponse(url=f"{redirect_uri}{sep}{urlencode(params)}", status_code=302)
-
-    client_ip = (
-        (request.headers.get("cf-connecting-ip") or "").strip()
-        or (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-        or (request.client.host if request.client else "global")
-    )
     with get_db() as conn:
+        ok, info = is_valid_client_redirect(conn, client_id, redirect_uri)
+        if not ok:
+            raise HTTPException(status_code=400, detail=info)
+
+        if not consume_consent_csrf_token(csrf_token):
+            return HTMLResponse(
+                render_consent_page(
+                    client_id=client_id,
+                    client_name=info or client_id,
+                    redirect_uri=redirect_uri,
+                    state=state,
+                    scope=scope,
+                    code_challenge=code_challenge,
+                    code_challenge_method=code_challenge_method,
+                    csrf_token=issue_consent_csrf_token(),
+                    error="Session expired or invalid CSRF token. Please try again.",
+                ),
+                status_code=400,
+            )
+
+        sep = "&" if "?" in redirect_uri else "?"
+        if decision != "approve":
+            params = {"error": "access_denied"}
+            if state:
+                params["state"] = state
+            return RedirectResponse(url=f"{redirect_uri}{sep}{urlencode(params)}", status_code=302)
+
+        client_ip = _extract_client_ip(request)
         code, error = create_authorization_code(
             conn,
             client_id=client_id,
@@ -765,7 +948,6 @@ async def oauth_authorize_post(request: Request) -> Response:
             client_ip=client_ip,
         )
         if error or not code:
-            _, info = is_valid_client_redirect(conn, client_id, redirect_uri)
             return HTMLResponse(
                 render_consent_page(
                     client_id=client_id,
@@ -775,6 +957,7 @@ async def oauth_authorize_post(request: Request) -> Response:
                     scope=scope,
                     code_challenge=code_challenge,
                     code_challenge_method=code_challenge_method,
+                    csrf_token=issue_consent_csrf_token(),
                     error=error or "Authorization failed.",
                 ),
                 status_code=400,
@@ -854,26 +1037,31 @@ async def mcp_post_endpoint(request: Request) -> Response:
             )
 
         changes: List[tuple[str, str]] = []
+        notifications: List[Tuple[str, str, str]] = []
 
         def on_change(evt: str, slug: str) -> None:
             changes.append((evt, slug))
+
+        def on_notify(evt: str, title: str, message: str) -> None:
+            notifications.append((evt, title, message))
 
         if isinstance(body, list):
             responses = []
             for item in body:
                 if isinstance(item, dict):
-                    res = handle_mcp_rpc(conn, item, session, on_change=on_change)
+                    res = handle_mcp_rpc(conn, item, session, on_change=on_change, on_notify=on_notify)
                     if res is not None:
                         responses.append(res)
             result_payload: Any = responses if responses else None
         elif isinstance(body, dict):
-            result_payload = handle_mcp_rpc(conn, body, session, on_change=on_change)
+            result_payload = handle_mcp_rpc(conn, body, session, on_change=on_change, on_notify=on_notify)
         else:
             return JSONResponse(
                 content={"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}},
                 status_code=400,
             )
 
+    _flush_notifications(notifications)
     for evt, slug in changes:
         _broadcast_event(evt, slug)
 

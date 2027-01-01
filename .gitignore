@@ -7,7 +7,14 @@ __pycache__/
 .relay_key
 mac-runner/config.json
 mac-runner/state.json
+mac-runner/*.tmp
 .env
 .DS_Store
 data/
 .pytest_cache/
+GEMINI.md
+CODEBASE_MAP.md
+PLAN.md
+*.key
+*.pem
+*.log

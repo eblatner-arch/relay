@@ -1,0 +1,9 @@
+backend/tests/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.db
+*.db-wal
+*.db-shm
+.relay_key
+.env

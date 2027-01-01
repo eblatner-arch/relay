@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 from pathlib import Path
 from typing import Any, Dict
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
+logger = logging.getLogger(__name__)
 OPTIONS_PATH = Path("/data/options.json")
+_SERVICE_RE = re.compile(r"^[a-z0-9_]+$")
 
 
 def _load_addon_options() -> Dict[str, Any]:
@@ -39,6 +43,10 @@ def send_ha_notification(event: str, title: str, message: str) -> bool:
 
     if service.startswith("notify."):
         service = service.split(".", 1)[1]
+
+    if not _SERVICE_RE.fullmatch(service):
+        logger.warning("Ignoring invalid notify_service value: %r", service)
+        return False
 
     if event == "plan" and not bool(opts.get("notify_on_plan", True)):
         return False

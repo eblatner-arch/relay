@@ -28,7 +28,9 @@
 
 ### 2. Expose via Cloudflare Tunnel & Google SSO (Recommended)
 1. Point `https://relay.example.com` to the add-on's internal Docker hostname on port `8000`.
-2. Protect `relay.example.com` with a **Cloudflare Zero Trust Access** self-hosted app using Google SSO and **Managed OAuth / Dynamic Client Registration** enabled, plus a path-scoped **Bypass** Access app for `relay.example.com/api/runner`.
+2. Protect `relay.example.com` with a **Cloudflare Zero Trust Access** self-hosted app using Google SSO and **Managed OAuth / Dynamic Client Registration** enabled.
+   - For `mac-runner/relay_runner.py`, create a **Service Auth** policy (Cloudflare Access **Service Token**) on a path-scoped Access app for `relay.example.com/api/runner/*`, and add `cf_access_client_id` + `cf_access_client_secret` to `mac-runner/config.json`.
+   - **Do NOT** set a Bypass policy on `/` or `/api/*` — keep the UI and REST API protected behind Cloudflare Access (or Home Assistant Ingress).
 3. Open Relay → **MCP & Runner Settings**, enable **Cloudflare Access Managed OAuth (Google SSO)**, and paste your **Cloudflare Team Domain** (`https://yourteam.cloudflareaccess.com`) and **AUD Tag**. *(Relay's built-in OAuth 2.1 + passcode flow also remains available as a fallback.)*
 
 ### 3. Connect Gemini Web (Custom Apps)

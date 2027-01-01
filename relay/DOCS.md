@@ -17,9 +17,11 @@ Route your public hostname (e.g., `https://relay.example.com`) to the add-on's i
 
 > **Cloudflare Access Managed OAuth (Google SSO):** Enable **Managed OAuth / Dynamic Client Registration** on your Cloudflare Access application for `relay.example.com`, then open Relay → **MCP & Runner Settings**, enable **Cloudflare Access Managed OAuth (Google SSO)**, and paste your **Cloudflare Team Domain** (`https://yourteam.cloudflareaccess.com`) and the app's **AUD Tag**.
 >
-> For the local Mac auto-runner (`mac-runner/relay_runner.py`), add a path-scoped **Bypass** Access application for `relay.example.com/api/runner` so the runner can authenticate directly with its Relay bearer token.
+> For the local Mac auto-runner (`mac-runner/relay_runner.py`), create a Cloudflare Access **Service Token** and attach a **Service Auth** policy to a path-scoped Access application for `relay.example.com/api/runner/*`, then set `cf_access_client_id` and `cf_access_client_secret` in `mac-runner/config.json`. The runner authenticates to Cloudflare Access with the service token and to Relay with its bearer token.
 >
-> *(Alternatively, if you prefer Relay's built-in OAuth 2.1 + passcode consent screen instead of Cloudflare Access Managed OAuth, bypass Access on `/.well-known/*`, `/oauth/*`, `/mcp`, and `/api/runner/*`.)*
+> **Do NOT bypass Access on `/` or `/api/*`.** Keep the Relay UI and management API behind Cloudflare Access (or Home Assistant Ingress).
+>
+> *(Alternatively, if you prefer Relay's built-in OAuth 2.1 + passcode consent screen instead of Cloudflare Access Managed OAuth, bypass Access only on `/.well-known/*`, `/oauth/*`, and `/mcp`, and keep a Service Token on `/api/runner/*`.)*
 
 ## Connecting Gemini & Antigravity
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -12,6 +13,17 @@ import pytest
 from fastapi.testclient import TestClient
 
 from relay.backend import crypto, db, main, oauth_mcp
+
+
+def _extract_csrf(html_text: str) -> str:
+    m = re.search(r'name="csrf_token"\s+value="([^"]+)"', html_text)
+    assert m, "csrf_token hidden input not found"
+    return m.group(1)
+
+
+def _get_plaintext_creds() -> dict:
+    with db.get_db() as conn:
+        return oauth_mcp.ensure_mcp_credentials(conn)
 
 
 def _pkce_pair() -> tuple[str, str]:
@@ -30,6 +42,10 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     crypto.clear_crypto_cache()
     oauth_mcp._AUTH_CODES.clear()
     oauth_mcp._PASSCODE_FAILURES.clear()
+    oauth_mcp._CONSENT_CSRF_TOKENS.clear()
+    oauth_mcp._DCR_ATTEMPTS.clear()
+    oauth_mcp._CF_JWKS_CACHE.clear()
+    oauth_mcp._CF_JWKS_LAST_FORCE_REFRESH.clear()
     db.init_db()
     with db.get_db() as conn:
         oauth_mcp.ensure_mcp_credentials(conn)
@@ -97,9 +113,11 @@ def test_oauth_pkce_dcr_and_mcp_tools(client: TestClient):
     assert "S256" in asm["code_challenge_methods_supported"]
     assert asm["registration_endpoint"].endswith("/oauth/register")
 
-    # Fetch passcode from status API
-    status = client.get("/api/mcp/status").json()
-    passcode = status["passcode"]
+    # Fetch passcode from DB helper (status API masks secrets per F-06)
+    status_resp = client.get("/api/mcp/status")
+    assert status_resp.status_code == 200
+    assert status_resp.json()["secrets_masked"] is True
+    passcode = _get_plaintext_creds()["passcode"]
     assert passcode
 
     # Dynamic Client Registration
@@ -116,7 +134,7 @@ def test_oauth_pkce_dcr_and_mcp_tools(client: TestClient):
 
     verifier, challenge = _pkce_pair()
 
-    # Authorize GET renders consent form
+    # Authorize GET renders consent form with CSRF token and visible redirect URI
     page = client.get(
         "/oauth/authorize",
         params={
@@ -131,11 +149,16 @@ def test_oauth_pkce_dcr_and_mcp_tools(client: TestClient):
     )
     assert page.status_code == 200
     assert "Authorize Relay MCP" in page.text
+    assert "https://client.example.com/callback" in page.text
+    assert page.headers.get("x-frame-options") == "DENY"
+    assert "frame-ancestors 'none'" in page.headers.get("content-security-policy", "")
+    csrf_tok = _extract_csrf(page.text)
 
     # Bad passcode rejected
     bad = client.post(
         "/oauth/authorize",
         data={
+            "csrf_token": csrf_tok,
             "client_id": client_id,
             "redirect_uri": "https://client.example.com/callback",
             "state": "xyz123",
@@ -149,11 +172,13 @@ def test_oauth_pkce_dcr_and_mcp_tools(client: TestClient):
     )
     assert bad.status_code == 400
     assert "Invalid passcode" in bad.text
+    csrf_tok2 = _extract_csrf(bad.text)
 
     # Correct passcode redirects with code
     ok = client.post(
         "/oauth/authorize",
         data={
+            "csrf_token": csrf_tok2,
             "client_id": client_id,
             "redirect_uri": "https://client.example.com/callback",
             "state": "xyz123",
@@ -243,15 +268,15 @@ def test_oauth_pkce_dcr_and_mcp_tools(client: TestClient):
 
 
 def test_runner_claim_and_complete(client: TestClient):
-    status = client.get("/api/mcp/status").json()
-    runner_headers = {"Authorization": f"Bearer {status['runner_token']}"}
+    initial_token = _get_plaintext_creds()["runner_token"]
+    runner_headers = {"Authorization": f"Bearer {initial_token}"}
 
     # Missing auth fails and rotate endpoint is not exposed under /api/runner/
     assert client.get("/api/runner/next").status_code == 401
     assert client.post("/api/runner/rotate-token").status_code in (404, 405)
     rotated = client.post("/api/mcp/rotate-runner-token")
     assert rotated.status_code == 200
-    assert rotated.json()["runner_token"] != status["runner_token"]
+    assert rotated.json()["runner_token"] != initial_token
     runner_headers = {"Authorization": f"Bearer {rotated.json()['runner_token']}"}
 
     client.post("/api/projects", json={"slug": "alpha", "name": "Alpha"})
@@ -338,8 +363,8 @@ def test_cf_access_jwt_verification(client: TestClient, monkeypatch: pytest.Monk
 
 
 def test_runner_message_monitoring_and_loop_guard(client: TestClient):
-    status = client.get("/api/mcp/status").json()
-    runner_headers = {"Authorization": f"Bearer {status['runner_token']}"}
+    runner_token = _get_plaintext_creds()["runner_token"]
+    runner_headers = {"Authorization": f"Bearer {runner_token}"}
 
     # Missing auth fails
     assert client.get("/api/runner/messages/pending").status_code == 401
@@ -386,5 +411,363 @@ def test_runner_message_monitoring_and_loop_guard(client: TestClient):
     assert loop_item["message_id"] == g_msg["id"]
     assert loop_item["consecutive_agent_turns"] >= 2
     assert loop_item["loop_limit_reached"] is True
+
+
+# --- Milestone 2 Security Regression Tests (F-01 – F-19) ---
+
+
+def test_f01_ingress_header_does_not_bypass_runner_auth(client: TestClient):
+    res = client.get("/api/runner/next", headers={"X-Ingress-Path": "/api/hassio_ingress/fake"})
+    assert res.status_code == 401
+    res2 = client.get("/api/runner/messages/pending", headers={"X-Ingress-Path": "/api/hassio_ingress/fake"})
+    assert res2.status_code == 401
+
+
+def test_f02_ui_auth_guard_when_cf_access_enabled(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    import time
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+    team_domain = "https://myteam.cloudflareaccess.com"
+    aud_tag = "c" * 64
+    kid = "ui-kid-1"
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub = priv.public_key()
+
+    def b64u(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    def sign_jwt(payload: dict) -> str:
+        h = b64u(json.dumps({"alg": "RS256", "kid": kid, "typ": "JWT"}).encode("utf-8"))
+        p = b64u(json.dumps(payload).encode("utf-8"))
+        sig = priv.sign(f"{h}.{p}".encode("ascii"), padding.PKCS1v15(), hashes.SHA256())
+        return f"{h}.{p}.{b64u(sig)}"
+
+    monkeypatch.setattr(oauth_mcp, "_fetch_cf_jwks", lambda domain, force_refresh=False: {kid: pub})
+    assert client.put(
+        "/api/mcp/settings",
+        json={"cf_access_enabled": True, "cf_team_domain": "myteam", "cf_aud": aud_tag},
+    ).status_code == 200
+
+    # Remote request (simulated via CF-Connecting-IP) without JWT or bearer -> 401
+    remote = client.get("/api/projects", headers={"CF-Connecting-IP": "203.0.113.10"})
+    assert remote.status_code == 401
+
+    # Remote client host directly without JWT -> 401
+    with TestClient(main.app, client=("203.0.113.10", 54321)) as remote_client:
+        assert remote_client.get("/api/projects").status_code == 401
+        assert remote_client.get("/api/mcp/status").status_code == 401
+        # Spoofed X-Ingress-Path from non-Supervisor IP -> 401
+        assert remote_client.get("/api/projects", headers={"X-Ingress-Path": "/ingress/abc"}).status_code == 401
+        # Valid CF Access JWT -> 200
+        jwt_tok = sign_jwt({"iss": team_domain, "aud": [aud_tag], "exp": int(time.time()) + 600, "email": "e@example.com"})
+        assert remote_client.get("/api/projects", headers={"Cf-Access-Jwt-Assertion": jwt_tok}).status_code == 200
+
+    # Verified HA Supervisor Ingress IP + X-Ingress-Path -> 200
+    with TestClient(main.app, client=("172.30.32.2", 54321)) as ingress_client:
+        assert ingress_client.get("/api/projects", headers={"X-Ingress-Path": "/api/hassio_ingress/ok"}).status_code == 200
+
+    # Cross-origin state-changing request rejected (CSRF guard)
+    csrf_res = client.post(
+        "/api/projects",
+        headers={"Origin": "https://evil.example.com"},
+        json={"slug": "csrf", "name": "CSRF"},
+    )
+    assert csrf_res.status_code == 403
+
+
+def test_f03_cf_team_domain_strict_validation(client: TestClient):
+    for bad in (
+        "https://evil.example.com",
+        "http://yourteam.cloudflareaccess.com",
+        "https://user:pass@yourteam.cloudflareaccess.com",
+        "https://yourteam.cloudflareaccess.com:8443",
+        "https://yourteam.cloudflareaccess.com/extra",
+        "https://yourteam.cloudflareaccess.com.evil.com",
+    ):
+        r = client.put("/api/mcp/settings", json={"cf_team_domain": bad})
+        assert r.status_code == 400, f"Expected 400 for {bad}, got {r.status_code}"
+
+    ok = client.put("/api/mcp/settings", json={"cf_team_domain": "https://good-team.cloudflareaccess.com"})
+    assert ok.status_code == 200
+    assert ok.json()["cf_team_domain"] == "https://good-team.cloudflareaccess.com"
+
+
+def test_f05_oauth_deny_blocks_open_redirect(client: TestClient):
+    reg = client.post(
+        "/oauth/register",
+        json={
+            "client_name": "Legit Client",
+            "redirect_uris": ["https://client.example.com/callback"],
+            "token_endpoint_auth_method": "none",
+        },
+    ).json()
+    _, challenge = _pkce_pair()
+    page = client.get(
+        "/oauth/authorize",
+        params={
+            "client_id": reg["client_id"],
+            "redirect_uri": "https://client.example.com/callback",
+            "response_type": "code",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        },
+    )
+    csrf_tok = _extract_csrf(page.text)
+
+    # Attempting to deny to an unregistered attacker redirect_uri must return 400, never 302
+    bad_deny = client.post(
+        "/oauth/authorize",
+        data={
+            "csrf_token": csrf_tok,
+            "client_id": reg["client_id"],
+            "redirect_uri": "https://evil.example.com/phish",
+            "decision": "deny",
+        },
+        follow_redirects=False,
+    )
+    assert bad_deny.status_code == 400
+    assert "location" not in bad_deny.headers
+
+    # Valid deny redirects safely to registered URI
+    ok_deny = client.post(
+        "/oauth/authorize",
+        data={
+            "csrf_token": csrf_tok,
+            "client_id": reg["client_id"],
+            "redirect_uri": "https://client.example.com/callback",
+            "state": "s1",
+            "decision": "deny",
+        },
+        follow_redirects=False,
+    )
+    assert ok_deny.status_code == 302
+    assert ok_deny.headers["location"].startswith("https://client.example.com/callback?")
+    assert "error=access_denied" in ok_deny.headers["location"]
+
+
+def test_f06_masked_secrets_and_no_store_headers(client: TestClient):
+    creds = _get_plaintext_creds()
+    resp = client.get("/api/mcp/status")
+    assert resp.status_code == 200
+    assert resp.headers.get("cache-control") == "no-store"
+    assert resp.headers.get("pragma") == "no-cache"
+    assert resp.headers.get("x-content-type-options") == "nosniff"
+    assert resp.headers.get("referrer-policy") == "no-referrer"
+    data = resp.json()
+    assert data["secrets_masked"] is True
+    for key in ("client_secret", "passcode", "runner_token"):
+        assert data[key] != creds[key]
+        assert data[key].startswith("••••")
+        assert data[key].endswith(creds[key][-4:])
+
+    # Rotate reveals newly generated secrets once, subsequent status call masks them again
+    rot = client.post("/api/mcp/rotate-credentials", json={"rotate_passcode": True})
+    assert rot.status_code == 200
+    assert rot.headers.get("cache-control") == "no-store"
+    rot_data = rot.json()
+    assert set(rot_data["secrets_revealed"]) == {"client_secret", "passcode"}
+    assert not rot_data["client_secret"].startswith("••••")
+    assert not rot_data["passcode"].startswith("••••")
+
+    after = client.get("/api/mcp/status").json()
+    assert after["client_secret"].startswith("••••")
+    assert after["passcode"].startswith("••••")
+
+
+def test_f08_evicted_dcr_client_rejected_on_refresh(client: TestClient):
+    creds = _get_plaintext_creds()
+    reg = client.post(
+        "/oauth/register",
+        json={
+            "client_name": "Ephemeral Client",
+            "redirect_uris": ["https://client.example.com/callback"],
+            "token_endpoint_auth_method": "none",
+        },
+    ).json()
+    client_id = reg["client_id"]
+    verifier, challenge = _pkce_pair()
+
+    page = client.get(
+        "/oauth/authorize",
+        params={
+            "client_id": client_id,
+            "redirect_uri": "https://client.example.com/callback",
+            "response_type": "code",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        },
+    )
+    ok = client.post(
+        "/oauth/authorize",
+        data={
+            "csrf_token": _extract_csrf(page.text),
+            "client_id": client_id,
+            "redirect_uri": "https://client.example.com/callback",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "passcode": creds["passcode"],
+            "decision": "approve",
+        },
+        follow_redirects=False,
+    )
+    code = parse_qs(urlparse(ok.headers["location"]).query)["code"][0]
+    tok = client.post(
+        "/oauth/token",
+        data={
+            "grant_type": "authorization_code",
+            "client_id": client_id,
+            "code": code,
+            "redirect_uri": "https://client.example.com/callback",
+            "code_verifier": verifier,
+        },
+    )
+    assert tok.status_code == 200
+    assert tok.headers.get("pragma") == "no-cache"
+    refresh = tok.json()["refresh_token"]
+
+    # Evict DCR client from DB
+    with db.get_db() as conn:
+        clients = oauth_mcp._load_dynamic_clients(conn)
+        clients.pop(client_id, None)
+        oauth_mcp._save_dynamic_clients(conn, clients)
+
+    # Refresh must fail closed with invalid_client
+    ref = client.post(
+        "/oauth/token",
+        data={"grant_type": "refresh_token", "client_id": client_id, "refresh_token": refresh},
+    )
+    assert ref.status_code == 400
+    assert ref.json()["error"] == "invalid_client"
+
+
+def test_f11_readonly_scope_blocks_write_tools(client: TestClient):
+    creds = _get_plaintext_creds()
+    reg = client.post(
+        "/oauth/register",
+        json={
+            "client_name": "ReadOnly Client",
+            "redirect_uris": ["https://client.example.com/callback"],
+            "token_endpoint_auth_method": "none",
+        },
+    ).json()
+    client_id = reg["client_id"]
+    verifier, challenge = _pkce_pair()
+
+    page = client.get(
+        "/oauth/authorize",
+        params={
+            "client_id": client_id,
+            "redirect_uri": "https://client.example.com/callback",
+            "response_type": "code",
+            "scope": "relay:read",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        },
+    )
+    ok = client.post(
+        "/oauth/authorize",
+        data={
+            "csrf_token": _extract_csrf(page.text),
+            "client_id": client_id,
+            "redirect_uri": "https://client.example.com/callback",
+            "scope": "relay:read",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "passcode": creds["passcode"],
+            "decision": "approve",
+        },
+        follow_redirects=False,
+    )
+    code = parse_qs(urlparse(ok.headers["location"]).query)["code"][0]
+    tok = client.post(
+        "/oauth/token",
+        data={
+            "grant_type": "authorization_code",
+            "client_id": client_id,
+            "code": code,
+            "redirect_uri": "https://client.example.com/callback",
+            "code_verifier": verifier,
+        },
+    ).json()
+    assert tok["scope"] == "relay:read"
+    headers = {"Authorization": f"Bearer {tok['access_token']}"}
+
+    # Read tool succeeds
+    r_read = client.post(
+        "/mcp",
+        headers=headers,
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_projects", "arguments": {}}},
+    )
+    assert r_read.status_code == 200
+    assert not r_read.json()["result"].get("isError")
+
+    # Write tool blocked
+    r_write = client.post(
+        "/mcp",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "create_project", "arguments": {"slug": "nope", "name": "Nope"}},
+        },
+    )
+    assert r_write.status_code == 200
+    res_body = r_write.json()["result"]
+    assert res_body.get("isError") is True
+    assert "relay:write" in res_body["content"][0]["text"]
+
+
+def test_f09_dcr_rejects_bad_redirect_and_auth_method(client: TestClient):
+    assert client.post(
+        "/oauth/register",
+        json={"redirect_uris": ["https://client.example.com/cb#frag"], "token_endpoint_auth_method": "none"},
+    ).status_code == 400
+    assert client.post(
+        "/oauth/register",
+        json={"redirect_uris": ["https://client.example.com/" + "a" * 2050], "token_endpoint_auth_method": "none"},
+    ).status_code == 400
+    assert client.post(
+        "/oauth/register",
+        json={"redirect_uris": ["https://client.example.com/cb"], "token_endpoint_auth_method": "private_key_jwt"},
+    ).status_code == 400
+
+
+def test_f07_f14_runner_security_helpers(tmp_path: Path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("relay_runner", Path("mac-runner/relay_runner.py"))
+    runner = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(runner)
+
+    # Non-HTTPS rejected except loopback
+    with pytest.raises(ValueError):
+        runner._validate_relay_url("http://relay.example.com")
+    assert runner._validate_relay_url("http://127.0.0.1:8000/") == "http://127.0.0.1:8000"
+    assert runner._validate_relay_url("https://relay.example.com/") == "https://relay.example.com"
+
+    # Symlink refusal & 512 KB cap in sync_docs_to_repo
+    outside = tmp_path / "outside.md"
+    outside.write_text("orig", encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "PLAN.md").symlink_to(outside)
+    with pytest.raises(ValueError):
+        runner.sync_docs_to_repo(repo, {"PLAN.md": "pwned"})
+    assert outside.read_text(encoding="utf-8") == "orig"
+
+    with pytest.raises(ValueError):
+        runner.sync_docs_to_repo(repo, {"GEMINI.md": "x" * (512 * 1024 + 1)})
+
+    # Secret redaction
+    redacted = runner._redact_secrets(
+        "Authorization: Bearer relay_run_abc123 CF-Access-Client-Secret: topsecret99",
+        extra_secrets=["topsecret99"],
+    )
+    assert "relay_run_abc123" not in redacted
+    assert "topsecret99" not in redacted
+    assert "[REDACTED]" in redacted
 
 

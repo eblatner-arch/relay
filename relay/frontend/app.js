@@ -43,7 +43,8 @@
       .replaceAll("&", "&amp;")
       .replaceAll("<", "&lt;")
       .replaceAll(">", "&gt;")
-      .replaceAll('"', "&quot;");
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
   }
 
   function renderMarkdown(raw) {
@@ -163,16 +164,21 @@
   }
 
   async function loadProjects() {
-    state.projects = await api("projects");
-    if (!state.activeSlug && state.projects.length > 0) {
-      const remembered = localStorage.getItem("relay-active-slug");
-      const found = state.projects.find((p) => p.slug === remembered);
-      state.activeSlug = found ? found.slug : state.projects[0].slug;
-    } else if (state.activeSlug && !state.projects.some((p) => p.slug === state.activeSlug)) {
-      state.activeSlug = state.projects[0]?.slug || null;
+    try {
+      state.projects = await api("projects");
+      if (!state.activeSlug && state.projects.length > 0) {
+        const remembered = localStorage.getItem("relay-active-slug");
+        const found = state.projects.find((p) => p.slug === remembered);
+        state.activeSlug = found ? found.slug : state.projects[0].slug;
+      } else if (state.activeSlug && !state.projects.some((p) => p.slug === state.activeSlug)) {
+        state.activeSlug = state.projects[0]?.slug || null;
+      }
+      renderProjects();
+      switchTab(state.activeTab);
+    } catch (err) {
+      showToast(err.message);
+      throw err;
     }
-    renderProjects();
-    switchTab(state.activeTab);
   }
 
   function selectProject(slug) {
@@ -184,97 +190,109 @@
 
   async function loadThread() {
     if (!state.activeSlug) return;
-    const msgs = await api(`projects/${encodeURIComponent(state.activeSlug)}/messages?limit=120`);
-    const container = $("thread-list");
-    container.innerHTML = msgs.length
-      ? msgs
-          .map(
-            (m) => `
-        <article class="msg-card author-${escHtml(m.author)}">
-          <div class="msg-head">
-            <span class="author-pill ${escHtml(m.author)}">${escHtml(m.author)}</span>
-            <span class="msg-time">${escHtml(formatTime(m.created_at))}</span>
-          </div>
-          <div class="msg-body">${renderMarkdown(m.body)}</div>
-        </article>`
-          )
-          .join("")
-      : `<div class="muted">No messages yet. Post a note or connect your planner agent via MCP.</div>`;
-    container.scrollTop = container.scrollHeight;
+    try {
+      const msgs = await api(`projects/${encodeURIComponent(state.activeSlug)}/messages?limit=120`);
+      const container = $("thread-list");
+      container.innerHTML = msgs.length
+        ? msgs
+            .map(
+              (m) => `
+          <article class="msg-card author-${escHtml(m.author)}">
+            <div class="msg-head">
+              <span class="author-pill ${escHtml(m.author)}">${escHtml(m.author)}</span>
+              <span class="msg-time">${escHtml(formatTime(m.created_at))}</span>
+            </div>
+            <div class="msg-body">${renderMarkdown(m.body)}</div>
+          </article>`
+            )
+            .join("")
+        : `<div class="muted">No messages yet. Post a note or connect your planner agent via MCP.</div>`;
+      container.scrollTop = container.scrollHeight;
+    } catch (err) {
+      showToast(err.message);
+    }
   }
 
   async function loadMilestones() {
     if (!state.activeSlug) return;
-    const q = state.milestoneFilter ? `?status=${encodeURIComponent(state.milestoneFilter)}` : "";
-    const items = await api(`projects/${encodeURIComponent(state.activeSlug)}/milestones${q}`);
-    const container = $("milestone-list");
-    if (!items.length) {
-      container.innerHTML = `<div class="muted">No milestones match this view.</div>`;
-      return;
-    }
-    container.innerHTML = items
-      .map((m) => {
-        const canApprove = m.status === "planned";
-        const canRequeue = m.status === "failed";
-        return `
-          <article class="ms-card">
-            <div class="ms-head">
-              <div class="ms-title">
-                <span>M${escHtml(m.number)}: ${escHtml(m.title)}</span>
-                <span class="status-pill ${escHtml(m.status)}">${escHtml(m.status)}</span>
+    try {
+      const q = state.milestoneFilter ? `?status=${encodeURIComponent(state.milestoneFilter)}` : "";
+      const items = await api(`projects/${encodeURIComponent(state.activeSlug)}/milestones${q}`);
+      const container = $("milestone-list");
+      if (!items.length) {
+        container.innerHTML = `<div class="muted">No milestones match this view.</div>`;
+        return;
+      }
+      container.innerHTML = items
+        .map((m) => {
+          const canApprove = m.status === "planned";
+          const canRequeue = m.status === "failed";
+          return `
+            <article class="ms-card">
+              <div class="ms-head">
+                <div class="ms-title">
+                  <span>M${escHtml(m.number)}: ${escHtml(m.title)}</span>
+                  <span class="status-pill ${escHtml(m.status)}">${escHtml(m.status)}</span>
+                </div>
+                <div class="ms-actions">
+                  ${canApprove ? `<button class="btn ok" data-approve="${m.id}">Approve</button>` : ""}
+                  ${canRequeue ? `<button class="btn" data-approve="${m.id}">Re-queue</button>` : ""}
+                </div>
               </div>
-              <div class="ms-actions">
-                ${canApprove ? `<button class="btn ok" data-approve="${m.id}">Approve</button>` : ""}
-                ${canRequeue ? `<button class="btn" data-approve="${m.id}">Re-queue</button>` : ""}
+              <div class="ms-meta">
+                <span>By ${escHtml(m.created_by)}</span>
+                <span>Updated ${escHtml(formatTime(m.updated_at))}</span>
+                ${m.commit_hash ? `<span>Commit <code>${escHtml(m.commit_hash)}</code></span>` : ""}
               </div>
-            </div>
-            <div class="ms-meta">
-              <span>By ${escHtml(m.created_by)}</span>
-              <span>Updated ${escHtml(formatTime(m.updated_at))}</span>
-              ${m.commit_hash ? `<span>Commit <code>${escHtml(m.commit_hash)}</code></span>` : ""}
-            </div>
-            ${m.report ? `<details class="ms-detail" open><summary>Report</summary><pre>${escHtml(m.report)}</pre></details>` : ""}
-            ${m.second_eyes ? `<details class="ms-detail" open><summary>Second Eyes</summary><pre>${escHtml(m.second_eyes)}</pre></details>` : ""}
-            ${m.plan_snapshot ? `<details class="ms-detail"><summary>PLAN.md Snapshot</summary><pre>${escHtml(m.plan_snapshot)}</pre></details>` : ""}
-          </article>`;
-      })
-      .join("");
+              ${m.report ? `<details class="ms-detail" open><summary>Report</summary><pre>${escHtml(m.report)}</pre></details>` : ""}
+              ${m.second_eyes ? `<details class="ms-detail" open><summary>Second Eyes</summary><pre>${escHtml(m.second_eyes)}</pre></details>` : ""}
+              ${m.plan_snapshot ? `<details class="ms-detail"><summary>PLAN.md Snapshot</summary><pre>${escHtml(m.plan_snapshot)}</pre></details>` : ""}
+            </article>`;
+        })
+        .join("");
 
-    container.querySelectorAll("[data-approve]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        try {
-          await api(`milestones/${btn.dataset.approve}/approve`, { method: "POST" });
-          showToast("Milestone approved");
-          await loadProjects();
-        } catch (err) {
-          showToast(err.message);
-        }
+      container.querySelectorAll("[data-approve]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await api(`milestones/${btn.dataset.approve}/approve`, { method: "POST" });
+            showToast("Milestone approved");
+            await loadProjects();
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
       });
-    });
+    } catch (err) {
+      showToast(err.message);
+    }
   }
 
   async function loadDocs() {
     if (!state.activeSlug) return;
-    const docs = await api(`projects/${encodeURIComponent(state.activeSlug)}/docs`);
-    state.docsMap = {};
-    for (const d of docs) state.docsMap[d.name] = d;
-    const names = Array.from(new Set([...DEFAULT_DOCS, ...docs.map((d) => d.name)]));
-    if (!names.includes(state.activeDocName)) state.activeDocName = names[0];
+    try {
+      const docs = await api(`projects/${encodeURIComponent(state.activeSlug)}/docs`);
+      state.docsMap = {};
+      for (const d of docs) state.docsMap[d.name] = d;
+      const names = Array.from(new Set([...DEFAULT_DOCS, ...docs.map((d) => d.name)]));
+      if (!names.includes(state.activeDocName)) state.activeDocName = names[0];
 
-    const pills = $("doc-pills");
-    pills.innerHTML = "";
-    for (const name of names) {
-      const b = document.createElement("button");
-      b.className = `pill${name === state.activeDocName ? " active" : ""}`;
-      b.textContent = name;
-      b.addEventListener("click", () => {
-        state.activeDocName = name;
-        renderActiveDoc();
-        pills.querySelectorAll(".pill").forEach((el) => el.classList.toggle("active", el.textContent === name));
-      });
-      pills.appendChild(b);
+      const pills = $("doc-pills");
+      pills.innerHTML = "";
+      for (const name of names) {
+        const b = document.createElement("button");
+        b.className = `pill${name === state.activeDocName ? " active" : ""}`;
+        b.textContent = name;
+        b.addEventListener("click", () => {
+          state.activeDocName = name;
+          renderActiveDoc();
+          pills.querySelectorAll(".pill").forEach((el) => el.classList.toggle("active", el.textContent === name));
+        });
+        pills.appendChild(b);
+      }
+      renderActiveDoc();
+    } catch (err) {
+      showToast(err.message);
     }
-    renderActiveDoc();
   }
 
   function renderActiveDoc() {
@@ -285,42 +303,73 @@
       : `${state.activeDocName} · Not saved yet`;
   }
 
-  async function loadSettings() {
-    const data = await api("mcp/status");
+  function applySettingsData(data) {
+    const revealed = new Set(Array.isArray(data.secrets_revealed) ? data.secrets_revealed : []);
+    const secretFields = [
+      ["passcode", "cfg-passcode"],
+      ["client_secret", "cfg-client-secret"],
+      ["runner_token", "cfg-runner-token"],
+    ];
     $("cfg-endpoint").value = data.endpoint_url || "";
-    $("cfg-passcode").value = data.passcode || "";
     $("cfg-client-id").value = data.client_id || "";
-    $("cfg-client-secret").value = data.client_secret || "";
-    $("cfg-runner-token").value = data.runner_token || "";
-    $("cfg-enabled").checked = Boolean(data.enabled);
-    $("cfg-writes").checked = Boolean(data.allow_writes);
-    $("cfg-dcr").checked = Boolean(data.allow_dcr);
-    $("cfg-cf-enabled").checked = Boolean(data.cf_access_enabled);
-    $("cfg-cf-team-domain").value = data.cf_team_domain || "";
-    $("cfg-cf-aud").value = data.cf_aud || "";
-    $("cfg-public-url").value = data.public_url || "";
+    for (const [key, id] of secretFields) {
+      const el = $(id);
+      if (data[key] !== undefined) {
+        el.value = data[key] || "";
+        el.type = revealed.has(key) ? "text" : "password";
+      }
+    }
+    const note = $("cfg-secrets-note");
+    if (note) {
+      note.textContent = revealed.size
+        ? `Copy now — newly generated value (${Array.from(revealed).join(", ")}) will be masked next time Settings opens.`
+        : "Stored secrets are masked. Rotate or update to view a new secret once.";
+    }
+    if (data.enabled !== undefined) $("cfg-enabled").checked = Boolean(data.enabled);
+    if (data.allow_writes !== undefined) $("cfg-writes").checked = Boolean(data.allow_writes);
+    if (data.allow_dcr !== undefined) $("cfg-dcr").checked = Boolean(data.allow_dcr);
+    if (data.cf_access_enabled !== undefined) $("cfg-cf-enabled").checked = Boolean(data.cf_access_enabled);
+    if (data.cf_team_domain !== undefined) $("cfg-cf-team-domain").value = data.cf_team_domain || "";
+    if (data.cf_aud !== undefined) $("cfg-cf-aud").value = data.cf_aud || "";
+    if (data.public_url !== undefined) $("cfg-public-url").value = data.public_url || "";
     $("cfg-new-passcode").value = "";
 
-    const list = $("cfg-sessions");
-    if (!data.sessions || !data.sessions.length) {
-      list.innerHTML = `<div class="muted">No active OAuth sessions yet.</div>`;
-    } else {
-      list.innerHTML = data.sessions
-        .map(
-          (s) => `
-          <div class="session-row">
-            <div><strong>${escHtml(s.client_name)}</strong> <span class="muted">(${escHtml(s.client_id)})</span></div>
-            <button type="button" class="btn warn" data-revoke="${escHtml(s.session_id)}">Revoke</button>
-          </div>`
-        )
-        .join("");
-      list.querySelectorAll("[data-revoke]").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          await api("mcp/revoke", { method: "POST", body: JSON.stringify({ session_id: btn.dataset.revoke }) });
-          showToast("Session revoked");
-          loadSettings();
+    if (Array.isArray(data.sessions)) {
+      const list = $("cfg-sessions");
+      if (!data.sessions.length) {
+        list.innerHTML = `<div class="muted">No active OAuth sessions yet.</div>`;
+      } else {
+        list.innerHTML = data.sessions
+          .map(
+            (s) => `
+            <div class="session-row">
+              <div><strong>${escHtml(s.client_name)}</strong> <span class="muted">(${escHtml(s.client_id)})</span></div>
+              <button type="button" class="btn warn" data-revoke="${escHtml(s.session_id)}">Revoke</button>
+            </div>`
+          )
+          .join("");
+        list.querySelectorAll("[data-revoke]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            try {
+              const updated = await api("mcp/revoke", { method: "POST", body: JSON.stringify({ session_id: btn.dataset.revoke }) });
+              showToast("Session revoked");
+              applySettingsData(updated);
+            } catch (err) {
+              showToast(err.message);
+            }
+          });
         });
-      });
+      }
+    }
+  }
+
+  async function loadSettings() {
+    try {
+      const data = await api("mcp/status");
+      applySettingsData(data);
+    } catch (err) {
+      showToast(err.message);
+      throw err;
     }
   }
 
@@ -431,7 +480,12 @@
     $("btn-new-doc").addEventListener("click", () => {
       const name = prompt("Document filename (e.g. ARCHITECTURE.md):");
       if (!name || !name.trim()) return;
-      state.activeDocName = name.trim();
+      const clean = name.trim();
+      if (!/^[A-Za-z0-9._-]{1,120}$/.test(clean) || clean.includes("..")) {
+        showToast("Invalid document name. Use letters, digits, ., _, or - only.");
+        return;
+      }
+      state.activeDocName = clean;
       loadDocs();
     });
 
@@ -450,26 +504,40 @@
     });
 
     $("btn-copy-doc").addEventListener("click", async () => {
-      await navigator.clipboard.writeText($("doc-editor").value);
-      showToast("Copied to clipboard");
+      try {
+        await navigator.clipboard.writeText($("doc-editor").value);
+        showToast("Copied to clipboard");
+      } catch (err) {
+        showToast("Clipboard copy failed");
+      }
     });
 
     $("btn-open-settings").addEventListener("click", async () => {
-      await loadSettings();
-      $("modal-settings").showModal();
+      try {
+        await loadSettings();
+        $("modal-settings").showModal();
+      } catch (_) {}
     });
 
     document.querySelectorAll("[data-copy]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const val = $(btn.dataset.copy).value;
-        await navigator.clipboard.writeText(val);
-        showToast("Copied");
+        if (val.startsWith("••••")) {
+          showToast("Secret is masked — rotate or update to reveal a new value");
+          return;
+        }
+        try {
+          await navigator.clipboard.writeText(val);
+          showToast("Copied");
+        } catch (err) {
+          showToast("Clipboard copy failed");
+        }
       });
     });
 
     $("btn-save-settings").addEventListener("click", async () => {
       try {
-        await api("mcp/settings", {
+        const data = await api("mcp/settings", {
           method: "PUT",
           body: JSON.stringify({
             enabled: $("cfg-enabled").checked,
@@ -483,7 +551,7 @@
           }),
         });
         showToast("Settings saved");
-        await loadSettings();
+        applySettingsData(data);
       } catch (err) {
         showToast(err.message);
       }
@@ -491,22 +559,38 @@
 
     $("btn-rotate-oauth").addEventListener("click", async () => {
       if (!confirm("Rotate OAuth credentials and passcode? Existing Gemini sessions will need to re-authorize.")) return;
-      await api("mcp/rotate-credentials", { method: "POST", body: JSON.stringify({ rotate_passcode: true }) });
-      showToast("OAuth credentials rotated");
-      await loadSettings();
+      try {
+        const data = await api("mcp/rotate-credentials", { method: "POST", body: JSON.stringify({ rotate_passcode: true }) });
+        showToast("OAuth credentials rotated — copy them now");
+        applySettingsData(data);
+      } catch (err) {
+        showToast(err.message);
+      }
     });
 
     $("btn-rotate-runner").addEventListener("click", async () => {
       if (!confirm("Rotate the runner bearer token? Update mac-runner/config.json afterward.")) return;
-      await api("mcp/rotate-runner-token", { method: "POST" });
-      showToast("Runner token rotated");
-      await loadSettings();
+      try {
+        const data = await api("mcp/rotate-runner-token", { method: "POST" });
+        const el = $("cfg-runner-token");
+        el.value = data.runner_token || "";
+        el.type = "text";
+        const note = $("cfg-secrets-note");
+        if (note) note.textContent = "Copy now — new runner token will be masked next time Settings opens.";
+        showToast("Runner token rotated — copy it now");
+      } catch (err) {
+        showToast(err.message);
+      }
     });
 
     $("btn-revoke-all").addEventListener("click", async () => {
-      await api("mcp/revoke", { method: "POST", body: JSON.stringify({}) });
-      showToast("All sessions revoked");
-      await loadSettings();
+      try {
+        const data = await api("mcp/revoke", { method: "POST", body: JSON.stringify({}) });
+        showToast("All sessions revoked");
+        applySettingsData(data);
+      } catch (err) {
+        showToast(err.message);
+      }
     });
   }
 

@@ -5,18 +5,68 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode, urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
+MAX_DOC_BYTES = 512 * 1024  # 512 KB
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)(bearer\s+)\S+"),
+    re.compile(r"(?i)(cf-access-client-secret[:=\s]+)\S+"),
+    re.compile(r"\brelay_(?:run|at|rt|secret|dcr_sec)_[A-Za-z0-9_-]+"),
+)
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
+
+
+_HTTP_OPENER = build_opener(_NoRedirectHandler())
+
+
+def _validate_relay_url(raw_url: str) -> str:
+    cleaned = str(raw_url or "").strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").lower()
+    if not parsed.netloc or parsed.scheme not in ("http", "https"):
+        raise ValueError("relay_url must be a valid https:// URL.")
+    if parsed.scheme != "https" and host not in _LOOPBACK_HOSTS:
+        raise ValueError("relay_url must use https:// (http:// is only allowed for localhost/127.0.0.1/::1).")
+    return cleaned
+
+
+def _redact_secrets(text: str, extra_secrets: Optional[List[str]] = None) -> str:
+    out = str(text or "")
+    for secret in extra_secrets or []:
+        if secret:
+            out = out.replace(secret, "[REDACTED]")
+    out = _SECRET_PATTERNS[0].sub(r"\1[REDACTED]", out)
+    out = _SECRET_PATTERNS[1].sub(r"\1[REDACTED]", out)
+    out = _SECRET_PATTERNS[2].sub("[REDACTED]", out)
+    return out
+
+
+def _cf_access_headers(cfg: Dict[str, Any]) -> Dict[str, str]:
+    cid = str(cfg.get("cf_access_client_id") or "").strip()
+    csec = str(cfg.get("cf_access_client_secret") or "").strip()
+    if cid and csec:
+        return {
+            "CF-Access-Client-Id": cid,
+            "CF-Access-Client-Secret": csec,
+        }
+    return {}
 
 
 def load_config(path: Path) -> Dict[str, Any]:
@@ -24,9 +74,20 @@ def load_config(path: Path) -> Dict[str, Any]:
         raise FileNotFoundError(
             f"Config not found at {path}. Copy config.example.json to config.json and fill in your values."
         )
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if mode & 0o077:
+            print(
+                f"[relay-runner] WARNING: {path} has mode {mode:04o}; recommend chmod 600.",
+                file=sys.stderr,
+                flush=True,
+            )
+    except OSError:
+        pass
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("config.json must be a JSON object.")
+    data["relay_url"] = _validate_relay_url(str(data.get("relay_url") or ""))
     return data
 
 
@@ -46,14 +107,20 @@ def load_state(path: Path) -> Optional[Dict[str, Any]]:
 
 def save_state(path: Path, state: Dict[str, Any]) -> None:
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    encoded = json.dumps(state, indent=2).encode("utf-8")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, encoded)
+    finally:
+        os.close(fd)
+    os.chmod(tmp, 0o600)
     tmp.replace(path)
 
 
 def find_agy_binary(explicit: str = "") -> Optional[str]:
     if explicit:
         p = Path(explicit).expanduser()
-        if p.exists():
+        if p.is_file() and os.access(p, os.X_OK):
             return str(p)
     found = shutil.which("agy")
     if found:
@@ -64,23 +131,32 @@ def find_agy_binary(explicit: str = "") -> Optional[str]:
         Path("/opt/homebrew/bin/agy"),
         Path("/usr/local/bin/agy"),
     ):
-        if candidate.exists():
+        if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return None
 
 
-def http_json(url: str, token: str, method: str = "GET", payload: Optional[Dict[str, Any]] = None) -> Any:
+def http_json(
+    url: str,
+    token: str,
+    method: str = "GET",
+    payload: Optional[Dict[str, Any]] = None,
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> Any:
+    _validate_relay_url(url)
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/json",
         "User-Agent": "Relay-Runner/0.3",
     }
+    if extra_headers:
+        headers.update(extra_headers)
     data = None
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = Request(url, data=data, method=method, headers=headers)
-    with urlopen(req, timeout=30) as resp:
+    with _HTTP_OPENER.open(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -100,16 +176,26 @@ def parse_report_fields(stdout: str) -> Dict[str, str]:
 
 
 def sync_docs_to_repo(repo_dir: Path, docs: Dict[str, str]) -> None:
+    resolved_repo = repo_dir.resolve()
     for doc_name in ("GEMINI.md", "CODEBASE_MAP.md", "PLAN.md"):
         content = docs.get(doc_name)
         if content is not None and content != "":
-            target = repo_dir / doc_name
+            encoded_len = len(content.encode("utf-8"))
+            if encoded_len > MAX_DOC_BYTES:
+                raise ValueError(f"Document '{doc_name}' exceeds {MAX_DOC_BYTES} bytes limit.")
+            target = resolved_repo / doc_name
+            if target.is_symlink():
+                raise ValueError(f"Refusing to overwrite symlink '{target}'.")
+            if target.resolve().parent != resolved_repo:
+                raise ValueError(f"Refusing to write outside repo directory: '{target}'.")
             target.write_text(content, encoding="utf-8")
 
 
 def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
-    relay_url = str(cfg["relay_url"]).rstrip("/")
+    relay_url = _validate_relay_url(str(cfg["relay_url"]))
     token = str(cfg["runner_token"])
+    cf_headers = _cf_access_headers(cfg)
+    secrets_to_redact = [token, str(cfg.get("cf_access_client_secret") or "")]
     milestone_id = int(job["milestone_id"])
     slug = str(job["project_slug"])
     number = str(job["number"])
@@ -126,6 +212,7 @@ def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
                 "status": "failed",
                 "report": f"Runner has no local directory mapped for project slug '{slug}'.",
             },
+            extra_headers=cf_headers,
         )
         return
 
@@ -139,6 +226,7 @@ def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
                 "status": "failed",
                 "report": f"Mapped directory does not exist: {repo_dir}",
             },
+            extra_headers=cf_headers,
         )
         return
 
@@ -150,13 +238,24 @@ def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
             method="POST",
             payload={
                 "status": "failed",
-                "report": "Could not locate `agy` CLI binary on runner machine.",
+                "report": "Could not locate executable `agy` CLI binary on runner machine.",
             },
+            extra_headers=cf_headers,
         )
         return
 
     docs = job.get("docs") or {}
-    sync_docs_to_repo(repo_dir, docs)
+    try:
+        sync_docs_to_repo(repo_dir, docs)
+    except ValueError as exc:
+        http_json(
+            f"{relay_url}/api/runner/complete/{milestone_id}",
+            token,
+            method="POST",
+            payload={"status": "failed", "report": f"Doc sync refused: {exc}"},
+            extra_headers=cf_headers,
+        )
+        return
 
     plan_text = str(docs.get("PLAN.md") or "")
     combined_meta = f"{title}\n{plan_text[:1000]}".lower()
@@ -186,22 +285,28 @@ def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
         if proc.returncode == 0:
             payload = {"status": "done", **fields}
         else:
-            stderr_tail = (proc.stderr or "").strip()[-1500:]
+            stderr_tail = _redact_secrets((proc.stderr or "").strip()[-1500:], secrets_to_redact)
             report = fields["report"] or f"agy exited with code {proc.returncode}"
             if stderr_tail:
                 report = f"{report}\n\nstderr:\n{stderr_tail}"
             payload = {
                 "status": "failed",
-                "report": report[:4000],
+                "report": _redact_secrets(report, secrets_to_redact)[:4000],
                 "second_eyes": fields["second_eyes"],
                 "commit_hash": fields["commit_hash"],
             }
     except subprocess.TimeoutExpired:
         payload = {"status": "failed", "report": f"Timed out after {timeout}s."}
     except Exception as exc:
-        payload = {"status": "failed", "report": f"Runner error: {exc}"}
+        payload = {"status": "failed", "report": _redact_secrets(f"Runner error: {exc}", secrets_to_redact)}
 
-    http_json(f"{relay_url}/api/runner/complete/{milestone_id}", token, method="POST", payload=payload)
+    http_json(
+        f"{relay_url}/api/runner/complete/{milestone_id}",
+        token,
+        method="POST",
+        payload=payload,
+        extra_headers=cf_headers,
+    )
     print(f"[relay-runner] Completed {slug} M{number} -> {payload['status']}", flush=True)
 
 
@@ -215,8 +320,10 @@ def _format_transcript(messages: List[Dict[str, Any]]) -> str:
 
 
 def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_turns: int) -> None:
-    relay_url = str(cfg["relay_url"]).rstrip("/")
+    relay_url = _validate_relay_url(str(cfg["relay_url"]))
     token = str(cfg["runner_token"])
+    cf_headers = _cf_access_headers(cfg)
+    secrets_to_redact = [token, str(cfg.get("cf_access_client_secret") or "")]
     slug = str(item["project_slug"])
     msg_id = int(item["message_id"])
 
@@ -233,6 +340,7 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
                     "to prevent a loop. Post a user message when you'd like to continue."
                 ),
             },
+            extra_headers=cf_headers,
         )
         print(f"[relay-runner] Loop limit reached on {slug} (msg {msg_id}); paused.", flush=True)
         return
@@ -249,7 +357,7 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
 
     agy_bin = find_agy_binary(str(cfg.get("agy_path") or ""))
     if not agy_bin:
-        print("[relay-runner] Could not locate `agy` CLI binary.", file=sys.stderr, flush=True)
+        print("[relay-runner] Could not locate executable `agy` CLI binary.", file=sys.stderr, flush=True)
         return
 
     transcript = _format_transcript(item.get("recent_messages") or [])
@@ -268,8 +376,7 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
     chat_model = str(cfg.get("chat_model") or "").strip()
     if chat_model:
         cmd.extend(["--model", chat_model])
-    if bool(cfg.get("skip_permissions", False)):
-        cmd.append("--dangerously-skip-permissions")
+    # Never pass --dangerously-skip-permissions for automatic chat replies.
     cmd.extend(["-p", prompt])
 
     timeout = int(cfg.get("timeout_seconds", 900))
@@ -282,7 +389,7 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
             author = "antigravity"
             kind = "chat"
         else:
-            stderr_tail = (proc.stderr or "").strip()[-800:]
+            stderr_tail = _redact_secrets((proc.stderr or "").strip()[-800:], secrets_to_redact)
             reply_body = f"Auto-reply failed (exit {proc.returncode})."
             if stderr_tail:
                 reply_body += f"\n\n```\n{stderr_tail}\n```"
@@ -293,7 +400,7 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
         author = "system"
         kind = "system"
     except Exception as exc:
-        reply_body = f"Auto-reply runner error: {exc}"
+        reply_body = _redact_secrets(f"Auto-reply runner error: {exc}", secrets_to_redact)
         author = "system"
         kind = "system"
 
@@ -302,18 +409,20 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
         token,
         method="POST",
         payload={"author": author, "kind": kind, "body": reply_body},
+        extra_headers=cf_headers,
     )
     print(f"[relay-runner] Posted reply to {slug} (msg {msg_id}).", flush=True)
 
 
 def poll_once(cfg: Dict[str, Any], state_path: Path, from_start: bool = False) -> bool:
-    relay_url = str(cfg["relay_url"]).rstrip("/")
+    relay_url = _validate_relay_url(str(cfg["relay_url"]))
     token = str(cfg["runner_token"])
+    cf_headers = _cf_access_headers(cfg)
     slugs = ",".join(sorted((cfg.get("projects") or {}).keys()))
     query = f"?{urlencode({'slugs': slugs})}" if slugs else ""
 
     # 1. Always prioritize approved milestones first
-    resp = http_json(f"{relay_url}/api/runner/next{query}", token)
+    resp = http_json(f"{relay_url}/api/runner/next{query}", token, extra_headers=cf_headers)
     job = resp.get("job")
     if job:
         run_milestone_job(cfg, job)
@@ -334,6 +443,7 @@ def poll_once(cfg: Dict[str, Any], state_path: Path, from_start: bool = False) -
             init_resp = http_json(
                 f"{relay_url}/api/runner/messages/pending?{urlencode({'after_id': 0, 'slugs': slugs, 'max_auto_turns': max_auto_turns})}",
                 token,
+                extra_headers=cf_headers,
             )
             latest_id = int(init_resp.get("latest_id") or 0)
             state = {"last_message_id": latest_id}
@@ -345,7 +455,11 @@ def poll_once(cfg: Dict[str, Any], state_path: Path, from_start: bool = False) -
     params = {"after_id": after_id, "max_auto_turns": max_auto_turns}
     if slugs:
         params["slugs"] = slugs
-    msg_resp = http_json(f"{relay_url}/api/runner/messages/pending?{urlencode(params)}", token)
+    msg_resp = http_json(
+        f"{relay_url}/api/runner/messages/pending?{urlencode(params)}",
+        token,
+        extra_headers=cf_headers,
+    )
     item = msg_resp.get("item")
     if not item:
         return False

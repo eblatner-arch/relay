@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import html
 import json
+import logging
 import re
 import secrets
 import sqlite3
@@ -14,7 +15,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
-from urllib.request import Request as UrlRequest, urlopen
+from urllib.request import HTTPRedirectHandler, Request as UrlRequest, build_opener
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -22,24 +23,116 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from .crypto import decrypt_secret, encrypt_secret
 from .notify import send_ha_notification
 
+logger = logging.getLogger(__name__)
+
 MCP_PROTOCOL_VERSION = "2025-03-26"
 ACCESS_TOKEN_TTL_SECONDS = 86400  # 24 hours
 REFRESH_TOKEN_TTL_SECONDS = 90 * 86400  # 90 days rolling
 AUTH_CODE_TTL_SECONDS = 300  # 5 minutes
 MAX_FAILED_PASSCODE_ATTEMPTS = 5
+MAX_GLOBAL_FAILED_PASSCODE_ATTEMPTS = 20
 PASSCODE_LOCKOUT_SECONDS = 600  # 10 minutes
 MAX_AUDIT_ENTRIES = 60
 CF_JWKS_CACHE_TTL_SECONDS = 3600  # 1 hour
+CF_JWKS_FORCE_REFRESH_COOLDOWN_SECONDS = 60
+CF_JWKS_MAX_BYTES = 64 * 1024  # 64 KB
+TOKEN_LAST_USED_THROTTLE_SECONDS = 300  # 5 minutes
+CONSENT_CSRF_TTL_SECONDS = 600  # 10 minutes
+DCR_RATE_LIMIT_WINDOW_SECONDS = 600  # 10 minutes
+DCR_MAX_REGISTRATIONS_PER_IP = 10
+DCR_MAX_GLOBAL_REGISTRATIONS = 50
+MAX_REDIRECT_URI_LENGTH = 2048
 
 VALID_MILESTONE_STATUSES = ("planned", "approved", "running", "done", "failed")
 VALID_AUTHORS = ("user", "gemini", "antigravity", "system")
+VALID_TOKEN_AUTH_METHODS = ("none", "client_secret_post", "client_secret_basic")
+VALID_SCOPES = ("relay:read", "relay:write")
 
-# In-memory short-lived state (auth codes + passcode failure timestamps + CF JWKS cache)
+# In-memory short-lived state (auth codes, rate limits, CSRF tokens, CF JWKS cache)
 _AUTH_CODES: Dict[str, Dict[str, Any]] = {}
 _PASSCODE_FAILURES: Dict[str, List[float]] = {}
 _CF_JWKS_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_CF_JWKS_LAST_FORCE_REFRESH: Dict[str, float] = {}
+_CONSENT_CSRF_TOKENS: Dict[str, float] = {}
+_DCR_ATTEMPTS: Dict[str, List[float]] = {}
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_CF_TEAM_DOMAIN_RE = re.compile(r"^[a-z0-9-]+\.cloudflareaccess\.com$")
+_GLOBAL_LOCK_KEY = "__global__"
+
+
+class RateLimitError(Exception):
+    """Raised when an in-memory rate limit is exceeded."""
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise ValueError(f"Redirects are not permitted when fetching JWKS (HTTP {code}).")
+
+
+_CF_JWKS_OPENER = build_opener(_NoRedirectHandler())
+
+
+def _hash_ip(client_ip: str) -> str:
+    return hashlib.sha256((client_ip or "unknown").encode("utf-8")).hexdigest()[:12]
+
+
+def _mask_secret(value: str) -> str:
+    if not value:
+        return ""
+    if len(value) <= 4:
+        return "•" * len(value)
+    return f"••••{value[-4:]}"
+
+
+def normalize_scope(raw: str, default: str = "relay:read relay:write") -> str:
+    tokens = [t.strip() for t in (raw or "").split() if t.strip() in VALID_SCOPES]
+    deduped = list(dict.fromkeys(tokens))
+    if not deduped:
+        return default
+    return " ".join(deduped)
+
+
+def _prune_ephemeral_state(now: float) -> None:
+    for code, entry in list(_AUTH_CODES.items()):
+        if float(entry.get("expires_at") or 0) <= now:
+            _AUTH_CODES.pop(code, None)
+    for key, timestamps in list(_PASSCODE_FAILURES.items()):
+        fresh = [ts for ts in timestamps if now - ts < PASSCODE_LOCKOUT_SECONDS]
+        if fresh:
+            _PASSCODE_FAILURES[key] = fresh
+        else:
+            _PASSCODE_FAILURES.pop(key, None)
+    for tok, exp in list(_CONSENT_CSRF_TOKENS.items()):
+        if exp <= now:
+            _CONSENT_CSRF_TOKENS.pop(tok, None)
+    for key, timestamps in list(_DCR_ATTEMPTS.items()):
+        fresh = [ts for ts in timestamps if now - ts < DCR_RATE_LIMIT_WINDOW_SECONDS]
+        if fresh:
+            _DCR_ATTEMPTS[key] = fresh
+        else:
+            _DCR_ATTEMPTS.pop(key, None)
+
+
+def issue_consent_csrf_token() -> str:
+    now = time.time()
+    _prune_ephemeral_state(now)
+    if len(_CONSENT_CSRF_TOKENS) > 512:
+        oldest = sorted(_CONSENT_CSRF_TOKENS.items(), key=lambda kv: kv[1])[:128]
+        for k, _ in oldest:
+            _CONSENT_CSRF_TOKENS.pop(k, None)
+    tok = secrets.token_urlsafe(24)
+    _CONSENT_CSRF_TOKENS[tok] = now + CONSENT_CSRF_TTL_SECONDS
+    return tok
+
+
+def consume_consent_csrf_token(token: str) -> bool:
+    now = time.time()
+    _prune_ephemeral_state(now)
+    if not token:
+        return False
+    exp = _CONSENT_CSRF_TOKENS.pop(token, None)
+    return exp is not None and exp > now
 
 
 def _utc_now_iso() -> str:
@@ -251,14 +344,26 @@ def _normalize_cf_team_domain(raw: str) -> str:
     cleaned = (raw or "").strip().rstrip("/")
     if not cleaned:
         return ""
-    if cleaned.startswith("http://"):
-        cleaned = "https://" + cleaned[len("http://"):]
-    if not cleaned.startswith("https://"):
-        cleaned = f"https://{cleaned}.cloudflareaccess.com" if "." not in cleaned else f"https://{cleaned}"
+    if "://" in cleaned:
+        if not cleaned.lower().startswith("https://"):
+            raise ValueError("Cloudflare Team Domain must use https://")
+    elif "." not in cleaned:
+        cleaned = f"https://{cleaned}.cloudflareaccess.com"
+    else:
+        cleaned = f"https://{cleaned}"
     parsed = urlparse(cleaned)
-    if not parsed.netloc or "." not in parsed.netloc:
-        raise ValueError("Cloudflare Team Domain must look like https://yourteam.cloudflareaccess.com")
-    return f"https://{parsed.netloc.lower()}"
+    if parsed.scheme != "https":
+        raise ValueError("Cloudflare Team Domain must use https://")
+    if parsed.username or parsed.password or "@" in parsed.netloc:
+        raise ValueError("Cloudflare Team Domain must not contain userinfo.")
+    if parsed.port not in (None, 443):
+        raise ValueError("Cloudflare Team Domain must not specify a non-443 port.")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError("Cloudflare Team Domain must not include a path, query, or fragment.")
+    hostname = (parsed.hostname or "").lower()
+    if not _CF_TEAM_DOMAIN_RE.fullmatch(hostname):
+        raise ValueError("Cloudflare Team Domain must match https://<team>.cloudflareaccess.com")
+    return f"https://{hostname}"
 
 
 def _b64url_decode(segment: str) -> bytes:
@@ -279,10 +384,19 @@ def _fetch_cf_jwks(team_domain: str, *, force_refresh: bool = False) -> Dict[str
     cached = _CF_JWKS_CACHE.get(team_domain)
     if not force_refresh and cached and (now - cached[0]) < CF_JWKS_CACHE_TTL_SECONDS:
         return cached[1]
+    if force_refresh and cached:
+        last_force = _CF_JWKS_LAST_FORCE_REFRESH.get(team_domain, 0.0)
+        if (now - last_force) < CF_JWKS_FORCE_REFRESH_COOLDOWN_SECONDS:
+            return cached[1]
+    if force_refresh:
+        _CF_JWKS_LAST_FORCE_REFRESH[team_domain] = now
     certs_url = f"{team_domain.rstrip('/')}/cdn-cgi/access/certs"
     req = UrlRequest(certs_url, headers={"Accept": "application/json", "User-Agent": "Relay-MCP/0.2"})
-    with urlopen(req, timeout=5) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    with _CF_JWKS_OPENER.open(req, timeout=5) as resp:
+        raw = resp.read(CF_JWKS_MAX_BYTES + 1)
+    if len(raw) > CF_JWKS_MAX_BYTES:
+        raise ValueError("Cloudflare JWKS response exceeds 64 KB limit.")
+    data = json.loads(raw.decode("utf-8"))
     keys_by_kid: Dict[str, Any] = {}
     for jwk in data.get("keys") or []:
         kid = str(jwk.get("kid") or "").strip()
@@ -378,7 +492,12 @@ def verify_cf_access_jwt(
     }
 
 
-def get_mcp_status(conn: sqlite3.Connection, request_origin: str = "") -> Dict[str, Any]:
+def get_mcp_status(
+    conn: sqlite3.Connection,
+    request_origin: str = "",
+    *,
+    include_secrets: bool = False,
+) -> Dict[str, Any]:
     creds = ensure_mcp_credentials(conn)
     origin = (_get_setting(conn, "mcp_public_url").strip().rstrip("/") or request_origin.rstrip("/"))
     now = time.time()
@@ -414,9 +533,10 @@ def get_mcp_status(conn: sqlite3.Connection, request_origin: str = "") -> Dict[s
         "public_url": _get_setting(conn, "mcp_public_url").strip(),
         "endpoint_url": f"{origin}/mcp" if origin else "/mcp",
         "client_id": creds["client_id"],
-        "client_secret": creds["client_secret"],
-        "passcode": creds["passcode"],
-        "runner_token": creds["runner_token"],
+        "client_secret": creds["client_secret"] if include_secrets else _mask_secret(creds["client_secret"]),
+        "passcode": creds["passcode"] if include_secrets else _mask_secret(creds["passcode"]),
+        "runner_token": creds["runner_token"] if include_secrets else _mask_secret(creds["runner_token"]),
+        "secrets_masked": not include_secrets,
         "sessions": sessions,
         "audit_log": audit[:25],
     }
@@ -501,28 +621,52 @@ def build_authorization_server_metadata(conn: sqlite3.Connection, origin: str) -
 
 
 def _validate_redirect_uri(uri: str) -> bool:
-    if not uri:
+    if not uri or len(uri) > MAX_REDIRECT_URI_LENGTH:
+        return False
+    if "#" in uri or any(ord(ch) < 0x20 or ch.isspace() for ch in uri):
         return False
     parsed = urlparse(uri)
-    if parsed.scheme == "https" and parsed.netloc:
+    if parsed.fragment:
+        return False
+    if parsed.scheme == "https" and parsed.netloc and parsed.hostname:
         return True
     if parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1"):
         return True
     return False
 
 
-def register_dynamic_client(conn: sqlite3.Connection, body: Dict[str, Any]) -> Dict[str, Any]:
+def _check_dcr_rate_limit(client_ip: str) -> None:
+    now = time.time()
+    _prune_ephemeral_state(now)
+    ip_key = _hash_ip(client_ip)
+    ip_recent = [ts for ts in _DCR_ATTEMPTS.get(ip_key, []) if now - ts < DCR_RATE_LIMIT_WINDOW_SECONDS]
+    global_recent = [ts for ts in _DCR_ATTEMPTS.get(_GLOBAL_LOCK_KEY, []) if now - ts < DCR_RATE_LIMIT_WINDOW_SECONDS]
+    if len(ip_recent) >= DCR_MAX_REGISTRATIONS_PER_IP or len(global_recent) >= DCR_MAX_GLOBAL_REGISTRATIONS:
+        raise RateLimitError("Too many client registrations. Please try again later.")
+    ip_recent.append(now)
+    global_recent.append(now)
+    _DCR_ATTEMPTS[ip_key] = ip_recent
+    _DCR_ATTEMPTS[_GLOBAL_LOCK_KEY] = global_recent
+
+
+def register_dynamic_client(conn: sqlite3.Connection, body: Dict[str, Any], *, client_ip: str = "global") -> Dict[str, Any]:
     if _get_setting(conn, "mcp_allow_dcr") == "false":
         raise PermissionError("Dynamic client registration is disabled.")
+    _check_dcr_rate_limit(client_ip)
     redirect_uris = body.get("redirect_uris")
     if not isinstance(redirect_uris, list) or not redirect_uris:
         raise ValueError("redirect_uris must be a non-empty list.")
+    if len(redirect_uris) > 10:
+        raise ValueError("Too many redirect_uris (max 10).")
     for uri in redirect_uris:
         if not isinstance(uri, str) or not _validate_redirect_uri(uri):
             raise ValueError(f"Invalid redirect_uri: {uri}")
 
-    client_id = f"relay_dcr_{secrets.token_hex(12)}"
     auth_method = str(body.get("token_endpoint_auth_method") or "none").strip()
+    if auth_method not in VALID_TOKEN_AUTH_METHODS:
+        raise ValueError(f"Unsupported token_endpoint_auth_method: {auth_method}")
+
+    client_id = f"relay_dcr_{secrets.token_hex(12)}"
     client_secret = ""
     if auth_method != "none":
         client_secret = f"relay_dcr_sec_{secrets.token_urlsafe(24)}"
@@ -558,6 +702,21 @@ def register_dynamic_client(conn: sqlite3.Connection, body: Dict[str, Any]) -> D
     return resp
 
 
+def _load_static_redirect_allowlist(conn: sqlite3.Connection) -> Optional[List[str]]:
+    raw = _get_setting(conn, "mcp_static_redirect_uris").strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            items = [str(u).strip() for u in parsed if str(u).strip()]
+            return items or None
+    except Exception:
+        pass
+    items = [u.strip() for u in re.split(r"[\n,]+", raw) if u.strip()]
+    return items or None
+
+
 def _lookup_client(conn: sqlite3.Connection, client_id: str) -> Optional[Dict[str, Any]]:
     creds = ensure_mcp_credentials(conn)
     if client_id and hmac.compare_digest(client_id, creds["client_id"]):
@@ -565,7 +724,7 @@ def _lookup_client(conn: sqlite3.Connection, client_id: str) -> Optional[Dict[st
             "client_id": creds["client_id"],
             "client_secret_plain": creds["client_secret"],
             "client_name": "Static OAuth Client",
-            "redirect_uris": None,  # static client accepts any valid https/localhost redirect URI
+            "redirect_uris": _load_static_redirect_allowlist(conn),
             "token_endpoint_auth_method": "client_secret_post",
         }
     dcr = _load_dynamic_clients(conn).get(client_id)
@@ -595,9 +754,11 @@ def render_consent_page(
     scope: str,
     code_challenge: str,
     code_challenge_method: str,
+    csrf_token: str = "",
     error: str = "",
 ) -> str:
     err_html = f'<div class="err">{html.escape(error)}</div>' if error else ""
+    safe_scope = normalize_scope(scope)
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -616,20 +777,23 @@ def render_consent_page(
   button {{ flex:1; padding:10px 14px; border-radius:10px; border:none; font-size:14px; font-weight:600; cursor:pointer; }}
   .approve {{ background:#de6841; color:#fff; }}
   .deny {{ background:#2a2f39; color:#e5e0d8; }}
-  .meta {{ font-size:12px; color:#8d877e; margin-bottom:16px; word-break:break-all; }}
+  .meta {{ font-size:12px; color:#8d877e; margin-bottom:10px; word-break:break-all; }}
+  .meta code {{ color:#d4cec4; }}
 </style>
 </head>
 <body>
   <div class="card">
     <h1>Authorize Relay MCP</h1>
     <p><strong>{html.escape(client_name)}</strong> is requesting access to your Relay message board, docs, and milestones.</p>
-    <div class="meta">Scopes: {html.escape(scope)}</div>
+    <div class="meta">Scopes: <code>{html.escape(safe_scope)}</code></div>
+    <div class="meta">Redirect URI: <code>{html.escape(redirect_uri)}</code></div>
     {err_html}
     <form method="post" action="/oauth/authorize">
+      <input type="hidden" name="csrf_token" value="{html.escape(csrf_token)}">
       <input type="hidden" name="client_id" value="{html.escape(client_id)}">
       <input type="hidden" name="redirect_uri" value="{html.escape(redirect_uri)}">
       <input type="hidden" name="state" value="{html.escape(state)}">
-      <input type="hidden" name="scope" value="{html.escape(scope)}">
+      <input type="hidden" name="scope" value="{html.escape(safe_scope)}">
       <input type="hidden" name="code_challenge" value="{html.escape(code_challenge)}">
       <input type="hidden" name="code_challenge_method" value="{html.escape(code_challenge_method)}">
       <label for="passcode">Relay OAuth Passcode</label>
@@ -646,18 +810,24 @@ def render_consent_page(
 
 def _check_passcode_lockout(key: str) -> Optional[int]:
     now = time.time()
-    recent = [ts for ts in _PASSCODE_FAILURES.get(key, []) if now - ts < PASSCODE_LOCKOUT_SECONDS]
-    _PASSCODE_FAILURES[key] = recent
-    if len(recent) >= MAX_FAILED_PASSCODE_ATTEMPTS:
-        return int(PASSCODE_LOCKOUT_SECONDS - (now - recent[0]))
+    _prune_ephemeral_state(now)
+    ip_recent = [ts for ts in _PASSCODE_FAILURES.get(key, []) if now - ts < PASSCODE_LOCKOUT_SECONDS]
+    if len(ip_recent) >= MAX_FAILED_PASSCODE_ATTEMPTS:
+        return int(PASSCODE_LOCKOUT_SECONDS - (now - ip_recent[0]))
+    global_recent = [ts for ts in _PASSCODE_FAILURES.get(_GLOBAL_LOCK_KEY, []) if now - ts < PASSCODE_LOCKOUT_SECONDS]
+    if len(global_recent) >= MAX_GLOBAL_FAILED_PASSCODE_ATTEMPTS:
+        return int(PASSCODE_LOCKOUT_SECONDS - (now - global_recent[0]))
     return None
 
 
 def _record_passcode_failure(key: str) -> None:
     now = time.time()
-    recent = [ts for ts in _PASSCODE_FAILURES.get(key, []) if now - ts < PASSCODE_LOCKOUT_SECONDS]
-    recent.append(now)
-    _PASSCODE_FAILURES[key] = recent
+    ip_recent = [ts for ts in _PASSCODE_FAILURES.get(key, []) if now - ts < PASSCODE_LOCKOUT_SECONDS]
+    ip_recent.append(now)
+    _PASSCODE_FAILURES[key] = ip_recent
+    global_recent = [ts for ts in _PASSCODE_FAILURES.get(_GLOBAL_LOCK_KEY, []) if now - ts < PASSCODE_LOCKOUT_SECONDS]
+    global_recent.append(now)
+    _PASSCODE_FAILURES[_GLOBAL_LOCK_KEY] = global_recent
 
 
 def create_authorization_code(
@@ -673,7 +843,8 @@ def create_authorization_code(
 ) -> Tuple[Optional[str], Optional[str]]:
     if _get_setting(conn, "mcp_enabled") == "false":
         return None, "MCP server is disabled."
-    lock_secs = _check_passcode_lockout(client_ip)
+    ip_key = _hash_ip(client_ip)
+    lock_secs = _check_passcode_lockout(ip_key)
     if lock_secs is not None:
         return None, f"Too many failed attempts. Try again in {max(1, lock_secs // 60)} min."
 
@@ -686,17 +857,17 @@ def create_authorization_code(
 
     stored_hash = _get_setting(conn, "mcp_passcode_hash")
     if not _verify_hashed_secret(passcode.strip(), stored_hash):
-        _record_passcode_failure(client_ip)
-        append_audit_log(conn, "oauth_passcode_failed", f"ip={client_ip}", client_id)
+        _record_passcode_failure(ip_key)
+        append_audit_log(conn, "oauth_passcode_failed", f"ip_hash={ip_key}", client_id)
         return None, "Invalid passcode."
 
-    _PASSCODE_FAILURES.pop(client_ip, None)
+    _PASSCODE_FAILURES.pop(ip_key, None)
     code = f"relay_code_{secrets.token_urlsafe(24)}"
     _AUTH_CODES[code] = {
         "client_id": client_id,
         "client_name": client_name,
         "redirect_uri": redirect_uri,
-        "scope": scope or "relay:read relay:write",
+        "scope": normalize_scope(scope),
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
         "expires_at": time.time() + AUTH_CODE_TTL_SECONDS,
@@ -731,6 +902,7 @@ def exchange_token(
         return None, "MCP server is disabled."
 
     now = time.time()
+    _prune_ephemeral_state(now)
     tokens = [t for t in _load_tokens(conn) if float(t.get("refresh_expires_at") or 0) > now]
 
     if grant_type == "authorization_code":
@@ -763,6 +935,7 @@ def exchange_token(
                 "refresh_expires_at": now + REFRESH_TOKEN_TTL_SECONDS,
                 "created_at": _utc_now_iso(),
                 "last_used_at": _utc_now_iso(),
+                "last_used_epoch": now,
             }
         )
         _save_tokens(conn, tokens)
@@ -785,7 +958,7 @@ def exchange_token(
         if client_id and client_id != target.get("client_id"):
             return None, "invalid_client"
         client = _lookup_client(conn, str(target.get("client_id") or ""))
-        if client and not _verify_client_secret(client, client_secret):
+        if not client or not _verify_client_secret(client, client_secret):
             return None, "invalid_client"
 
         new_access = f"relay_at_{secrets.token_urlsafe(32)}"
@@ -795,6 +968,7 @@ def exchange_token(
         target["access_expires_at"] = now + ACCESS_TOKEN_TTL_SECONDS
         target["refresh_expires_at"] = now + REFRESH_TOKEN_TTL_SECONDS
         target["last_used_at"] = _utc_now_iso()
+        target["last_used_epoch"] = now
         _save_tokens(conn, tokens)
         return {
             "access_token": new_access,
@@ -824,8 +998,11 @@ def verify_bearer_token(conn: sqlite3.Connection, bearer_token: str) -> Optional
         if hmac.compare_digest(str(t.get("access_hash") or ""), tok_hash):
             if float(t.get("access_expires_at") or 0) <= now:
                 return None
-            t["last_used_at"] = _utc_now_iso()
-            _save_tokens(conn, tokens)
+            last_epoch = float(t.get("last_used_epoch") or 0.0)
+            if (now - last_epoch) >= TOKEN_LAST_USED_THROTTLE_SECONDS:
+                t["last_used_at"] = _utc_now_iso()
+                t["last_used_epoch"] = now
+                _save_tokens(conn, tokens)
             return {
                 "session_id": t.get("session_id", ""),
                 "client_id": t.get("client_id", ""),
@@ -891,6 +1068,7 @@ def create_milestone_record(
     plan_markdown: str = "",
     auto_approve: bool = False,
     created_by: str = "gemini",
+    on_notify: Optional[Callable[[str, str, str], None]] = None,
 ) -> Dict[str, Any]:
     status = "approved" if auto_approve else "planned"
     author = normalize_author(created_by, "gemini")
@@ -910,11 +1088,11 @@ def create_milestone_record(
         msg_body += "\n\nUpdated `PLAN.md`."
     insert_message(conn, project_id, author, msg_body, kind="plan", milestone_id=milestone_id)
     row = conn.execute("SELECT * FROM milestones WHERE id = ?", (milestone_id,)).fetchone()
-    send_ha_notification(
-        "plan",
-        f"Relay · {project_row['name']}",
-        f"Milestone {number}: {title} ({status})",
-    )
+    notify_args = ("plan", f"Relay · {project_row['name']}", f"Milestone {number}: {title} ({status})")
+    if on_notify is not None:
+        on_notify(*notify_args)
+    else:
+        send_ha_notification(*notify_args)
     return dict(row)
 
 
@@ -928,6 +1106,7 @@ def update_milestone_record(
     commit_hash: Optional[str] = None,
     author: str = "antigravity",
     post_thread_update: bool = True,
+    on_notify: Optional[Callable[[str, str, str], None]] = None,
 ) -> Tuple[Dict[str, Any], str]:
     existing = conn.execute(
         """
@@ -981,7 +1160,11 @@ def update_milestone_record(
         notify_msg = f"M{existing['number']} {existing['title']} → {new_status}"
         if new_second_eyes and new_second_eyes.strip().lower() != "none":
             notify_msg += f" | Second Eyes: {new_second_eyes.strip()[:120]}"
-        send_ha_notification("milestone_done", f"Relay · {existing['project_name']}", notify_msg)
+        notify_args = ("milestone_done", f"Relay · {existing['project_name']}", notify_msg)
+        if on_notify is not None:
+            on_notify(*notify_args)
+        else:
+            send_ha_notification(*notify_args)
 
     updated = conn.execute("SELECT * FROM milestones WHERE id = ?", (milestone_id,)).fetchone()
     return dict(updated), str(existing["project_slug"])
@@ -1148,9 +1331,18 @@ def _execute_tool(
     name: str,
     args: Dict[str, Any],
     on_change: Optional[Callable[[str, str], None]] = None,
+    session: Optional[Dict[str, Any]] = None,
+    on_notify: Optional[Callable[[str, str, str], None]] = None,
 ) -> Dict[str, Any]:
-    if name in _WRITE_TOOLS and _get_setting(conn, "mcp_allow_writes") == "false":
-        return _tool_error("Writes via MCP are currently disabled in Relay settings.")
+    scopes = set(normalize_scope(str((session or {}).get("scope") or "relay:read relay:write")).split())
+    if name in _WRITE_TOOLS:
+        if "relay:write" not in scopes:
+            return _tool_error("Insufficient scope: 'relay:write' is required for this tool.")
+        if _get_setting(conn, "mcp_allow_writes") == "false":
+            return _tool_error("Writes via MCP are currently disabled in Relay settings.")
+    else:
+        if "relay:read" not in scopes and "relay:write" not in scopes:
+            return _tool_error("Insufficient scope: 'relay:read' is required for this tool.")
 
     if name == "list_projects":
         rows = conn.execute(
@@ -1282,6 +1474,7 @@ def _execute_tool(
             plan_markdown=str(args.get("plan_markdown") or ""),
             auto_approve=bool(args.get("auto_approve", False)),
             created_by=str(args.get("created_by") or "gemini"),
+            on_notify=on_notify,
         )
         if on_change:
             on_change("milestone", str(proj["slug"]))
@@ -1296,6 +1489,7 @@ def _execute_tool(
             second_eyes=args.get("second_eyes"),
             commit_hash=args.get("commit_hash"),
             author=str(args.get("author") or "antigravity"),
+            on_notify=on_notify,
         )
         if on_change:
             on_change("milestone", proj_slug)
@@ -1342,6 +1536,7 @@ def handle_mcp_rpc(
     payload: Dict[str, Any],
     session: Dict[str, Any],
     on_change: Optional[Callable[[str, str], None]] = None,
+    on_notify: Optional[Callable[[str, str, str], None]] = None,
 ) -> Optional[Dict[str, Any]]:
     req_id = payload.get("id")
     method = str(payload.get("method") or "")
@@ -1372,19 +1567,20 @@ def handle_mcp_rpc(
     if method == "tools/call":
         tool_name = str(params.get("name") or "")
         arguments = params.get("arguments") or {}
+        client_id = str(session.get("client_id") or "")
+        detail = f"project={arguments.get('project_slug', arguments.get('milestone_id', ''))}"
         try:
-            result = _execute_tool(conn, tool_name, arguments, on_change=on_change)
-            append_audit_log(
-                conn,
-                f"tool:{tool_name}",
-                f"project={arguments.get('project_slug', arguments.get('milestone_id', ''))}",
-                str(session.get("client_id") or ""),
-            )
+            result = _execute_tool(conn, tool_name, arguments, on_change=on_change, session=session, on_notify=on_notify)
+            action = f"tool_failed:{tool_name}" if result.get("isError") else f"tool:{tool_name}"
+            append_audit_log(conn, action, detail, client_id)
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
         except (ValueError, LookupError) as exc:
+            append_audit_log(conn, f"tool_failed:{tool_name}", f"{detail} err={type(exc).__name__}", client_id)
             return {"jsonrpc": "2.0", "id": req_id, "result": _tool_error(str(exc))}
-        except Exception as exc:
-            return {"jsonrpc": "2.0", "id": req_id, "result": _tool_error(f"Internal error: {exc}")}
+        except Exception:
+            logger.exception("Unexpected error executing MCP tool '%s'", tool_name)
+            append_audit_log(conn, f"tool_failed:{tool_name}", f"{detail} err=internal", client_id)
+            return {"jsonrpc": "2.0", "id": req_id, "result": _tool_error("Internal server error.")}
 
     return {
         "jsonrpc": "2.0",

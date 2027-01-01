@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import stat
 from functools import lru_cache
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
+
+logger = logging.getLogger(__name__)
 
 
 def _default_key_path() -> Path:
@@ -20,6 +24,13 @@ def _default_key_path() -> Path:
 def _load_or_create_fernet(key_path: Path) -> Fernet:
     key_path.parent.mkdir(parents=True, exist_ok=True)
     if key_path.exists():
+        mode = stat.S_IMODE(key_path.stat().st_mode)
+        if mode & 0o077:
+            logger.warning(
+                "Relay encryption key %s has overly permissive mode %04o; expected 0600.",
+                key_path,
+                mode,
+            )
         raw = key_path.read_bytes().strip()
         return Fernet(raw)
     key = Fernet.generate_key()
@@ -54,4 +65,5 @@ def decrypt_secret(token: str) -> str:
     try:
         return fernet.decrypt(token.encode("ascii")).decode("utf-8")
     except (InvalidToken, ValueError):
+        logger.warning("Failed to decrypt stored Relay secret (invalid token or corrupted key).")
         return ""
