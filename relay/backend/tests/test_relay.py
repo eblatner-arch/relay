@@ -967,6 +967,103 @@ def test_runner_project_dir_discovery_and_autocreate(tmp_path: Path):
     assert runner._resolve_project_dir(cfg, "../escape", "Escape") is None
 
 
+def test_runner_doc_project_root_and_empty_report_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import importlib.util
+    import subprocess
+
+    spec = importlib.util.spec_from_file_location("relay_runner", Path("mac-runner/relay_runner.py"))
+    runner = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(runner)
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    existing = ws / "FileBackup"
+    existing.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    cfg = {
+        "relay_url": "https://relay.example.com",
+        "runner_token": "relay_run_testtoken",
+        "workspace_root": str(ws),
+        "search_roots": [str(ws)],
+        "auto_create_projects": True,
+        "projects": {},
+        "agy_path": "/bin/echo",
+    }
+
+    # 1. Valid Project Root in GEMINI.md resolves to existing repo without creating slug dir
+    resolved = runner._resolve_project_dir(
+        cfg,
+        "file-backup-tcc",
+        "FileBackup TCC",
+        docs={"GEMINI.md": f"- **Project Root:** `{existing}`\n"},
+    )
+    assert resolved == existing.resolve()
+    assert not (ws / "file-backup-tcc").exists()
+
+    # 2. Root outside allowed roots or nonexistent refuses and does NOT auto-create
+    assert (
+        runner._resolve_project_dir(
+            cfg,
+            "bad-outside",
+            "Bad Outside",
+            docs={"GEMINI.md": f"- **Project Root:** `{outside}`\n"},
+        )
+        is None
+    )
+    assert not (ws / "bad-outside").exists()
+    assert (
+        runner._resolve_project_dir(
+            cfg,
+            "bad-missing",
+            "Bad Missing",
+            docs={"CODEBASE_MAP.md": f"Root: `{ws / 'does-not-exist'}`\n"},
+        )
+        is None
+    )
+    assert not (ws / "bad-missing").exists()
+
+    # 3. allow_create=False refuses to create unknown slug dir
+    assert runner._resolve_project_dir(cfg, "chat-only-slug", "Chat Only", allow_create=False) is None
+    assert not (ws / "chat-only-slug").exists()
+
+    # 4. Empty response on exit 0 marks milestone failed, never done
+    posted: list[dict] = []
+
+    def fake_http_json(url, token, method="GET", payload=None, extra_headers=None):
+        posted.append({"url": url, "payload": payload})
+        return {"ok": True}
+
+    def fake_run(cmd, cwd=None, capture_output=True, text=True, timeout=None):
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"response": "", "duration_seconds": 1.0}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(runner, "http_json", fake_http_json)
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    monkeypatch.setattr(runner, "_fetch_quota_summary", lambda agy_bin: "")
+
+    runner.run_milestone_job(
+        cfg,
+        {
+            "milestone_id": 42,
+            "project_slug": "file-backup-tcc",
+            "project_name": "FileBackup TCC",
+            "number": "1",
+            "title": "Test Empty Report",
+            "docs": {"GEMINI.md": f"- **Project Root:** `{existing}`\n", "PLAN.md": "# Plan\n"},
+        },
+    )
+    assert len(posted) == 1
+    assert posted[0]["payload"]["status"] == "failed"
+    assert "empty report" in posted[0]["payload"]["report"].lower()
+
+
 def test_runner_usage_and_quota_formatting():
     import importlib.util
 

@@ -284,18 +284,61 @@ def sync_docs_to_repo(repo_dir: Path, docs: Dict[str, str]) -> None:
 
 
 _SLUG_SAFE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
+_DOC_ROOT_RE = re.compile(r"(?im)^[\s\-*#]*(?:project\s+)?root[\s*:`\"']+([~/][^\r\n`\"'<>]+)")
 
 
 def _norm_name(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (value or "").lower())
 
 
-def _resolve_project_dir(cfg: Dict[str, Any], slug: str, project_name: str = "") -> Optional[Path]:
+def _extract_doc_project_root(docs: Optional[Dict[str, str]]) -> Optional[str]:
+    if not isinstance(docs, dict):
+        return None
+    for doc_name in ("GEMINI.md", "CODEBASE_MAP.md"):
+        content = str(docs.get(doc_name) or "")
+        if not content:
+            continue
+        match = _DOC_ROOT_RE.search(content)
+        if match:
+            raw = match.group(1).strip().rstrip("`\"',.;) ")
+            if raw:
+                return raw
+    return None
+
+
+def _is_within_allowed_roots(candidate: Path, cfg: Dict[str, Any]) -> bool:
+    if candidate.is_symlink() or not candidate.is_dir():
+        return False
+    resolved = candidate.resolve()
+    bases: List[Path] = []
+    for root_raw in cfg.get("search_roots") or []:
+        if str(root_raw or "").strip():
+            bases.append(Path(str(root_raw)).expanduser().resolve())
+    workspace_raw = str(cfg.get("workspace_root") or "").strip()
+    if workspace_raw:
+        bases.append(Path(workspace_raw).expanduser().resolve())
+    for mapped_raw in (cfg.get("projects") or {}).values():
+        if str(mapped_raw or "").strip():
+            bases.append(Path(str(mapped_raw)).expanduser().resolve())
+    for base in bases:
+        if resolved == base or base in resolved.parents:
+            return True
+    return False
+
+
+def _resolve_project_dir(
+    cfg: Dict[str, Any],
+    slug: str,
+    project_name: str = "",
+    docs: Optional[Dict[str, str]] = None,
+    allow_create: bool = True,
+) -> Optional[Path]:
     """
     Resolve a local project directory for `slug`:
-    1. Explicit mapping in `cfg["projects"]` (auto-created if missing and `auto_create_projects` is enabled).
-    2. Case/punctuation-insensitive match against direct subdirectories in `cfg["search_roots"]` (non-symlinks).
-    3. Auto-created directory `<workspace_root>/<slug>` when `auto_create_projects` is enabled.
+    1. Explicit mapping in `cfg["projects"]` (auto-created if missing and `allow_create` + `auto_create_projects`).
+    2. Explicit `Project Root:` / `Root:` path declared in `GEMINI.md` or `CODEBASE_MAP.md` (must exist within allowed roots).
+    3. Case/punctuation-insensitive match against direct subdirectories in `cfg["search_roots"]` (non-symlinks).
+    4. Auto-created directory `<workspace_root>/<slug>` when `allow_create` and `auto_create_projects` are enabled.
     """
     auto_create = bool(cfg.get("auto_create_projects", False))
     projects = cfg.get("projects") or {}
@@ -303,10 +346,23 @@ def _resolve_project_dir(cfg: Dict[str, Any], slug: str, project_name: str = "")
         mapped = Path(str(projects[slug])).expanduser().resolve()
         if mapped.is_dir():
             return mapped
-        if auto_create:
+        if allow_create and auto_create:
             mapped.mkdir(parents=True, exist_ok=True)
             print(f"[relay-runner] Created mapped project directory: {mapped}", flush=True)
             return mapped
+        return None
+
+    doc_root = _extract_doc_project_root(docs)
+    if doc_root:
+        candidate = Path(doc_root).expanduser()
+        if _is_within_allowed_roots(candidate, cfg):
+            return candidate.resolve()
+        print(
+            f"[relay-runner] Doc declared Project Root '{doc_root}' for '{slug}', "
+            "but it does not exist or is outside allowed roots; refusing to auto-create.",
+            file=sys.stderr,
+            flush=True,
+        )
         return None
 
     target_norms = {_norm_name(slug)}
@@ -332,7 +388,7 @@ def _resolve_project_dir(cfg: Dict[str, Any], slug: str, project_name: str = "")
             continue
 
     workspace_raw = str(cfg.get("workspace_root") or "").strip()
-    if auto_create and workspace_raw:
+    if allow_create and auto_create and workspace_raw:
         if not _SLUG_SAFE_RE.match((slug or "").strip().lower()):
             print(f"[relay-runner] Refusing unsafe slug for auto-create: '{slug}'.", file=sys.stderr, flush=True)
             return None
@@ -359,7 +415,8 @@ def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
     number = str(job["number"])
     title = str(job["title"])
 
-    repo_dir = _resolve_project_dir(cfg, slug, project_name)
+    docs = job.get("docs") or {}
+    repo_dir = _resolve_project_dir(cfg, slug, project_name, docs=docs, allow_create=True)
     if repo_dir is None:
         http_json(
             f"{relay_url}/api/runner/complete/{milestone_id}",
@@ -387,7 +444,6 @@ def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
         )
         return
 
-    docs = job.get("docs") or {}
     try:
         sync_docs_to_repo(repo_dir, docs)
     except ValueError as exc:
@@ -428,11 +484,14 @@ def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
         quota = _fetch_quota_summary(agy_bin)
         footer = _format_usage_footer(model_label, meta, quota)
         fields = parse_report_fields(response_text)
-        if proc.returncode == 0:
+        if proc.returncode == 0 and fields["report"].strip():
             payload = {"status": "done", **fields, "usage_footer": footer}
         else:
             stderr_tail = _redact_secrets((proc.stderr or "").strip()[-1500:], secrets_to_redact)
-            report = fields["report"] or f"agy exited with code {proc.returncode}"
+            if proc.returncode == 0 and not fields["report"].strip():
+                report = f"agy exited 0 in {repo_dir} but produced an empty report (refusing to mark milestone done)."
+            else:
+                report = fields["report"] or f"agy exited with code {proc.returncode}"
             if stderr_tail:
                 report = f"{report}\n\nstderr:\n{stderr_tail}"
             payload = {
@@ -493,10 +552,16 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
         print(f"[relay-runner] Loop limit reached on {slug} (msg {msg_id}); paused.", flush=True)
         return
 
-    repo_dir = _resolve_project_dir(cfg, slug, str(item.get("project_name") or ""))
+    repo_dir = _resolve_project_dir(cfg, slug, str(item.get("project_name") or ""), allow_create=False)
     if repo_dir is None:
-        print(f"[relay-runner] Skipping msg {msg_id}: could not resolve or create folder for '{slug}'.", flush=True)
-        return
+        workspace_raw = str(cfg.get("workspace_root") or "").strip()
+        if workspace_raw:
+            ws = Path(workspace_raw).expanduser().resolve()
+            if ws.is_dir():
+                repo_dir = ws
+        if repo_dir is None:
+            print(f"[relay-runner] Skipping msg {msg_id}: could not resolve folder for '{slug}'.", flush=True)
+            return
 
     agy_bin = find_agy_binary(str(cfg.get("agy_path") or ""))
     if not agy_bin:
