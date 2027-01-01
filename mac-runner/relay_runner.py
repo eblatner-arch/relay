@@ -191,6 +191,71 @@ def sync_docs_to_repo(repo_dir: Path, docs: Dict[str, str]) -> None:
             target.write_text(content, encoding="utf-8")
 
 
+_SLUG_SAFE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
+
+
+def _norm_name(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (value or "").lower())
+
+
+def _resolve_project_dir(cfg: Dict[str, Any], slug: str, project_name: str = "") -> Optional[Path]:
+    """
+    Resolve a local project directory for `slug`:
+    1. Explicit mapping in `cfg["projects"]` (auto-created if missing and `auto_create_projects` is enabled).
+    2. Case/punctuation-insensitive match against direct subdirectories in `cfg["search_roots"]` (non-symlinks).
+    3. Auto-created directory `<workspace_root>/<slug>` when `auto_create_projects` is enabled.
+    """
+    auto_create = bool(cfg.get("auto_create_projects", False))
+    projects = cfg.get("projects") or {}
+    if slug in projects and str(projects[slug] or "").strip():
+        mapped = Path(str(projects[slug])).expanduser().resolve()
+        if mapped.is_dir():
+            return mapped
+        if auto_create:
+            mapped.mkdir(parents=True, exist_ok=True)
+            print(f"[relay-runner] Created mapped project directory: {mapped}", flush=True)
+            return mapped
+        return None
+
+    target_norms = {_norm_name(slug)}
+    if project_name:
+        pn = _norm_name(project_name)
+        if pn:
+            target_norms.add(pn)
+    target_norms.discard("")
+
+    for root_raw in cfg.get("search_roots") or []:
+        if not root_raw:
+            continue
+        root = Path(str(root_raw)).expanduser()
+        if not root.is_dir():
+            continue
+        try:
+            for child in sorted(root.iterdir()):
+                if child.is_symlink() or not child.is_dir() or child.name.startswith("."):
+                    continue
+                if _norm_name(child.name) in target_norms:
+                    return child.resolve()
+        except OSError:
+            continue
+
+    workspace_raw = str(cfg.get("workspace_root") or "").strip()
+    if auto_create and workspace_raw:
+        if not _SLUG_SAFE_RE.match((slug or "").strip().lower()):
+            print(f"[relay-runner] Refusing unsafe slug for auto-create: '{slug}'.", file=sys.stderr, flush=True)
+            return None
+        root = Path(workspace_raw).expanduser().resolve()
+        target = (root / slug.strip().lower()).resolve()
+        if target.parent != root:
+            print(f"[relay-runner] Refusing path outside workspace_root: '{target}'.", file=sys.stderr, flush=True)
+            return None
+        target.mkdir(parents=True, exist_ok=True)
+        print(f"[relay-runner] Created project directory: {target}", flush=True)
+        return target
+
+    return None
+
+
 def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
     relay_url = _validate_relay_url(str(cfg["relay_url"]))
     token = str(cfg["runner_token"])
@@ -198,33 +263,19 @@ def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
     secrets_to_redact = [token, str(cfg.get("cf_access_client_secret") or "")]
     milestone_id = int(job["milestone_id"])
     slug = str(job["project_slug"])
+    project_name = str(job.get("project_name") or "")
     number = str(job["number"])
     title = str(job["title"])
 
-    projects = cfg.get("projects") or {}
-    repo_raw = projects.get(slug)
-    if not repo_raw:
+    repo_dir = _resolve_project_dir(cfg, slug, project_name)
+    if repo_dir is None:
         http_json(
             f"{relay_url}/api/runner/complete/{milestone_id}",
             token,
             method="POST",
             payload={
                 "status": "failed",
-                "report": f"Runner has no local directory mapped for project slug '{slug}'.",
-            },
-            extra_headers=cf_headers,
-        )
-        return
-
-    repo_dir = Path(str(repo_raw)).expanduser().resolve()
-    if not repo_dir.is_dir():
-        http_json(
-            f"{relay_url}/api/runner/complete/{milestone_id}",
-            token,
-            method="POST",
-            payload={
-                "status": "failed",
-                "report": f"Mapped directory does not exist: {repo_dir}",
+                "report": f"Runner could not resolve or create a local directory for project slug '{slug}'.",
             },
             extra_headers=cf_headers,
         )
@@ -345,14 +396,9 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
         print(f"[relay-runner] Loop limit reached on {slug} (msg {msg_id}); paused.", flush=True)
         return
 
-    projects = cfg.get("projects") or {}
-    repo_raw = projects.get(slug)
-    if not repo_raw:
-        print(f"[relay-runner] Skipping msg {msg_id}: no folder mapped for '{slug}'.", flush=True)
-        return
-    repo_dir = Path(str(repo_raw)).expanduser().resolve()
-    if not repo_dir.is_dir():
-        print(f"[relay-runner] Skipping msg {msg_id}: missing dir {repo_dir}.", flush=True)
+    repo_dir = _resolve_project_dir(cfg, slug, str(item.get("project_name") or ""))
+    if repo_dir is None:
+        print(f"[relay-runner] Skipping msg {msg_id}: could not resolve or create folder for '{slug}'.", flush=True)
         return
 
     agy_bin = find_agy_binary(str(cfg.get("agy_path") or ""))
@@ -418,7 +464,8 @@ def poll_once(cfg: Dict[str, Any], state_path: Path, from_start: bool = False) -
     relay_url = _validate_relay_url(str(cfg["relay_url"]))
     token = str(cfg["runner_token"])
     cf_headers = _cf_access_headers(cfg)
-    slugs = ",".join(sorted((cfg.get("projects") or {}).keys()))
+    auto_discover = bool(cfg.get("auto_create_projects", False)) or bool(cfg.get("search_roots"))
+    slugs = "" if auto_discover else ",".join(sorted((cfg.get("projects") or {}).keys()))
     query = f"?{urlencode({'slugs': slugs})}" if slugs else ""
 
     # 1. Always prioritize approved milestones first
@@ -440,8 +487,11 @@ def poll_once(cfg: Dict[str, Any], state_path: Path, from_start: bool = False) -
             save_state(state_path, state)
         else:
             # First run: skip historical messages and start watching from now
+            init_params = {"after_id": 0, "max_auto_turns": max_auto_turns}
+            if slugs:
+                init_params["slugs"] = slugs
             init_resp = http_json(
-                f"{relay_url}/api/runner/messages/pending?{urlencode({'after_id': 0, 'slugs': slugs, 'max_auto_turns': max_auto_turns})}",
+                f"{relay_url}/api/runner/messages/pending?{urlencode(init_params)}",
                 token,
                 extra_headers=cf_headers,
             )

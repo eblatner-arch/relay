@@ -924,6 +924,42 @@ def test_delete_milestone_rest_and_mcp(client: TestClient):
     assert client.get("/api/projects/ms-del/milestones").json() == []
 
 
+def test_runner_project_dir_discovery_and_autocreate(tmp_path: Path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("relay_runner", Path("mac-runner/relay_runner.py"))
+    runner = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(runner)
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    existing_fb = ws / "FileBackup"
+    existing_fb.mkdir()
+    mapped_dir = tmp_path / "custom-sol"
+    mapped_dir.mkdir()
+
+    cfg = {
+        "workspace_root": str(ws),
+        "search_roots": [str(ws)],
+        "auto_create_projects": True,
+        "projects": {"sol": str(mapped_dir)},
+    }
+
+    # Explicit map wins
+    assert runner._resolve_project_dir(cfg, "sol", "Sol") == mapped_dir.resolve()
+    # Discovery matches existing folder case/punctuation-insensitively
+    assert runner._resolve_project_dir(cfg, "file-backup", "File Backup") == existing_fb.resolve()
+    assert runner._resolve_project_dir(cfg, "filebackup", "FileBackup") == existing_fb.resolve()
+    # Unknown slug auto-creates inside workspace_root
+    created = runner._resolve_project_dir(cfg, "brand-new-app", "Brand New App")
+    assert created == (ws / "brand-new-app").resolve()
+    assert created.is_dir()
+    # Traversal refused
+    assert runner._resolve_project_dir(cfg, "../escape", "Escape") is None
+
+
+
 
 
 

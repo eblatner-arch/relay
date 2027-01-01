@@ -12,6 +12,11 @@
   "chat_model": "gemini-helium-medium",
   "milestone_model": "gemini-helium-high",
   "heavy_milestone_model": "gemini-4-neon-medium",
+  "workspace_root": "/path/to/your/workspace",
+  "search_roots": [
+    "/path/to/your/workspace"
+  ],
+  "auto_create_projects": true,
   "projects": {
     "my-app": "/path/to/your/project"
   }
