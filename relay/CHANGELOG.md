@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.4
+- Moved the runner's `usage_footer` into its own payload field on `POST /api/runner/complete/{id}` so token & `5h`/`1w` quota stats always render at the very bottom of milestone reports (after **Second Eyes** and **Commit**).
+- Rendered Markdown `---` dividers as styled `<hr>` lines in thread messages.
+
 ## 0.3.3
 - Added **Delete** support for individual milestones via `DELETE /api/milestones/{id}`, a new MCP `delete_milestone` tool (so Gemini can clear unapproved or obsolete plans directly), and a **Delete** button on each milestone card in the Web UI.
 - Added `Cache-Control: no-cache, no-store, must-revalidate` headers and `?v=0.3.3` cache-busting query strings for `index.html`, `styles.css`, and `app.js` so UI updates appear immediately after Home Assistant add-on upgrades.

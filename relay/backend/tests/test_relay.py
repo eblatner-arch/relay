@@ -301,15 +301,23 @@ def test_runner_claim_and_complete(client: TestClient):
     done = client.post(
         f"/api/runner/complete/{ms['id']}",
         headers=runner_headers,
-        json={"status": "done", "report": "Passed 10/10", "second_eyes": "none", "commit_hash": "deadbee"},
+        json={
+            "status": "done",
+            "report": "Passed 10/10",
+            "second_eyes": "none",
+            "commit_hash": "deadbee",
+            "usage_footer": "---\n`gemini-helium-high` · 12.0k tok · 5.0s · Quota: 5h `40%` / 1w `58%`",
+        },
     )
     assert done.status_code == 200
     assert done.json()["status"] == "done"
 
-    # Thread now contains plan, pickup, and report
+    # Thread now contains plan, pickup, and report with usage footer strictly at the end
     msgs = client.get("/api/projects/alpha/messages").json()
     assert len(msgs) == 3
-    assert "deadbee" in msgs[-1]["body"]
+    body = msgs[-1]["body"]
+    assert "deadbee" in body
+    assert body.index("Second Eyes:") < body.index("deadbee") < body.index("Quota: 5h")
 
 
 def test_cf_access_jwt_verification(client: TestClient, monkeypatch: pytest.MonkeyPatch):

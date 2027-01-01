@@ -1104,6 +1104,7 @@ def update_milestone_record(
     report: Optional[str] = None,
     second_eyes: Optional[str] = None,
     commit_hash: Optional[str] = None,
+    usage_footer: Optional[str] = None,
     author: str = "antigravity",
     post_thread_update: bool = True,
     on_notify: Optional[Callable[[str, str, str], None]] = None,
@@ -1149,6 +1150,8 @@ def update_milestone_record(
             lines.append(f"**Second Eyes:** {new_second_eyes.strip()}")
         if new_commit:
             lines.append(f"**Commit:** `{new_commit.strip()}`")
+        if usage_footer and usage_footer.strip():
+            lines.append(usage_footer.strip())
         insert_message(
             conn,
             int(existing["project_id"]),
@@ -1593,7 +1596,7 @@ def handle_mcp_rpc(
             "result": {
                 "protocolVersion": client_proto or MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "relay-mcp", "version": "0.3.3"},
+                "serverInfo": {"name": "relay-mcp", "version": "0.3.4"},
             },
         }
 

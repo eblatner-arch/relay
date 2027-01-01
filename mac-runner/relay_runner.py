@@ -429,8 +429,7 @@ def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
         footer = _format_usage_footer(model_label, meta, quota)
         fields = parse_report_fields(response_text)
         if proc.returncode == 0:
-            fields["report"] = _append_footer(fields["report"], footer, 4000)
-            payload = {"status": "done", **fields}
+            payload = {"status": "done", **fields, "usage_footer": footer}
         else:
             stderr_tail = _redact_secrets((proc.stderr or "").strip()[-1500:], secrets_to_redact)
             report = fields["report"] or f"agy exited with code {proc.returncode}"
@@ -438,9 +437,10 @@ def run_milestone_job(cfg: Dict[str, Any], job: Dict[str, Any]) -> None:
                 report = f"{report}\n\nstderr:\n{stderr_tail}"
             payload = {
                 "status": "failed",
-                "report": _append_footer(_redact_secrets(report, secrets_to_redact), footer, 4000),
+                "report": _redact_secrets(report, secrets_to_redact)[:4000],
                 "second_eyes": fields["second_eyes"],
                 "commit_hash": fields["commit_hash"],
+                "usage_footer": footer,
             }
         print(f"[relay-runner] Usage {slug} M{number}: {footer.replace(chr(10), ' ')}", flush=True)
     except subprocess.TimeoutExpired:

@@ -178,6 +178,7 @@ button, input, textarea, select { font: inherit; color: inherit; }
 .msg-body pre code { background: transparent; padding: 0; }
 .msg-body h1, .msg-body h2, .msg-body h3 { margin: 10px 0 6px; font-size: 15px; }
 .msg-body ul { margin: 4px 0 8px 20px; padding: 0; }
+.msg-body hr { border: none; border-top: 1px solid var(--border); margin: 10px 0; }
 
 .composer { border-top: 1px solid var(--border); padding-top: 12px; }
 .composer-row { display: grid; grid-template-columns: 140px minmax(0, 1fr) auto; gap: 8px; align-items: end; }

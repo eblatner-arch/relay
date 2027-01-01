@@ -70,6 +70,9 @@
           } else if (/^#\s+/.test(line)) {
             if (inList) { out.push("</ul>"); inList = false; }
             out.push(`<h1>${inlineMd(line.replace(/^#\s+/, ""))}</h1>`);
+          } else if (/^---+$/.test(line.trim())) {
+            if (inList) { out.push("</ul>"); inList = false; }
+            out.push("<hr>");
           } else if (/^[-*]\s+/.test(line)) {
             if (!inList) { out.push("<ul>"); inList = true; }
             out.push(`<li>${inlineMd(line.replace(/^[-*]\s+/, ""))}</li>`);

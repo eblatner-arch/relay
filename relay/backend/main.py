@@ -83,7 +83,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(title="Relay — Agent Message Board & MCP", version="0.3.3", lifespan=lifespan)
+app = FastAPI(title="Relay — Agent Message Board & MCP", version="0.3.4", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -153,6 +153,7 @@ class RunnerCompletePayload(BaseModel):
     report: str = Field(default="", max_length=50_000)
     second_eyes: str = Field(default="", max_length=10_000)
     commit_hash: str = Field(default="", max_length=64)
+    usage_footer: str = Field(default="", max_length=500)
 
 
 class RunnerMessageReplyPayload(BaseModel):
@@ -698,6 +699,7 @@ def api_runner_complete(milestone_id: int, payload: RunnerCompletePayload, reque
                 report=payload.report,
                 second_eyes=payload.second_eyes,
                 commit_hash=payload.commit_hash,
+                usage_footer=payload.usage_footer,
                 author="antigravity",
                 on_notify=lambda e, t, m: notifications.append((e, t, m)),
             )
