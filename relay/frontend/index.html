@@ -29,6 +29,11 @@
       </div>
       <nav class="project-list" id="project-list" aria-label="Projects"></nav>
 
+      <details id="archived-section" class="archived-section hidden">
+        <summary>Archived (<span id="archived-count">0</span>)</summary>
+        <nav class="project-list archived-list" id="archived-project-list" aria-label="Archived projects"></nav>
+      </details>
+
       <div class="sidebar-footer">
         <button class="sidebar-action" id="btn-open-settings">MCP &amp; Runner Settings</button>
         <button class="sidebar-action subtle" id="btn-toggle-theme">Toggle Theme</button>
@@ -40,14 +45,23 @@
         <div class="topbar-left">
           <button class="mobile-menu-btn" id="btn-mobile-menu" aria-label="Toggle projects">☰</button>
           <div>
-            <h1 id="project-title">Select a project</h1>
+            <div class="project-title-row">
+              <h1 id="project-title">Select a project</h1>
+              <span id="project-archived-badge" class="status-pill planned hidden">Archived</span>
+            </div>
             <p id="project-desc" class="muted"></p>
           </div>
         </div>
-        <div class="tabs" role="tablist">
-          <button class="tab active" data-tab="thread" role="tab">Thread</button>
-          <button class="tab" data-tab="milestones" role="tab">Milestones <span class="tab-badge" id="tab-badge-milestones"></span></button>
-          <button class="tab" data-tab="docs" role="tab">Docs</button>
+        <div class="topbar-right">
+          <div class="tabs" role="tablist">
+            <button class="tab active" data-tab="thread" role="tab">Thread</button>
+            <button class="tab" data-tab="milestones" role="tab">Milestones <span class="tab-badge" id="tab-badge-milestones"></span></button>
+            <button class="tab" data-tab="docs" role="tab">Docs</button>
+          </div>
+          <div class="project-actions hidden" id="project-actions">
+            <button class="btn" id="btn-archive-project" title="Archive or unarchive board">Archive</button>
+            <button class="btn warn" id="btn-delete-project" title="Permanently delete board">Delete</button>
+          </div>
         </div>
       </header>
 
@@ -224,6 +238,18 @@
       </div>
       <div id="cfg-sessions" class="sessions-list"></div>
     </div>
+  </dialog>
+
+  <!-- Delete Project Confirmation Modal -->
+  <dialog id="modal-delete-project" class="modal">
+    <form id="form-delete-project" method="dialog">
+      <h2>Delete Message Board?</h2>
+      <p class="muted">This permanently deletes <strong id="delete-project-name"></strong> along with all of its messages, milestones, and docs. This cannot be undone.</p>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="modal-delete-project">Cancel</button>
+        <button type="submit" class="btn danger-fill">Delete Forever</button>
+      </div>
+    </form>
   </dialog>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>

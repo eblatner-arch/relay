@@ -83,7 +83,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(title="Relay — Agent Message Board & MCP", version="0.3.1", lifespan=lifespan)
+app = FastAPI(title="Relay — Agent Message Board & MCP", version="0.3.2", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -112,6 +112,12 @@ class ProjectCreatePayload(BaseModel):
     slug: str = Field(max_length=80)
     name: str = Field(max_length=120)
     description: str = Field(default="", max_length=1000)
+
+
+class ProjectPatchPayload(BaseModel):
+    archived: Optional[bool] = None
+    name: Optional[str] = Field(default=None, max_length=120)
+    description: Optional[str] = Field(default=None, max_length=1000)
 
 
 class MessageCreatePayload(BaseModel):
@@ -333,11 +339,12 @@ async def api_events(request: Request) -> StreamingResponse:
 
 
 @app.get("/api/projects")
-def api_list_projects(request: Request) -> List[Dict[str, Any]]:
+def api_list_projects(request: Request, include_archived: bool = Query(default=True)) -> List[Dict[str, Any]]:
     with get_db() as conn:
         _require_ui_auth(request, conn)
+        where_clause = "" if include_archived else "WHERE p.archived = 0"
         rows = conn.execute(
-            """
+            f"""
             SELECT p.*,
                 (SELECT COUNT(*) FROM milestones m WHERE m.project_id = p.id AND m.status = 'planned') AS planned_count,
                 (SELECT COUNT(*) FROM milestones m WHERE m.project_id = p.id AND m.status = 'approved') AS approved_count,
@@ -345,6 +352,7 @@ def api_list_projects(request: Request) -> List[Dict[str, Any]]:
                 (SELECT COUNT(*) FROM milestones m WHERE m.project_id = p.id AND m.status = 'done') AS done_count,
                 (SELECT COUNT(*) FROM messages msg WHERE msg.project_id = p.id) AS message_count
             FROM projects p
+            {where_clause}
             ORDER BY p.updated_at DESC, p.id DESC
             """
         ).fetchall()
@@ -366,6 +374,25 @@ def api_create_project(payload: ProjectCreatePayload, request: Request) -> Dict[
             (slug, payload.name.strip(), payload.description.strip()),
         )
         row = conn.execute("SELECT * FROM projects WHERE id = ?", (cur.lastrowid,)).fetchone()
+    _broadcast_event("project", slug)
+    return dict(row)
+
+
+@app.patch("/api/projects/{slug}")
+def api_patch_project(slug: str, payload: ProjectPatchPayload, request: Request) -> Dict[str, Any]:
+    with get_db() as conn:
+        _require_ui_auth(request, conn)
+        proj = get_project_by_slug(conn, slug)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        new_archived = int(bool(payload.archived)) if payload.archived is not None else int(proj["archived"])
+        new_name = payload.name.strip() if payload.name is not None and payload.name.strip() else str(proj["name"])
+        new_desc = payload.description.strip() if payload.description is not None else str(proj["description"] or "")
+        conn.execute(
+            "UPDATE projects SET name = ?, description = ?, archived = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (new_name, new_desc, new_archived, proj["id"]),
+        )
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (proj["id"],)).fetchone()
     _broadcast_event("project", slug)
     return dict(row)
 
@@ -574,7 +601,7 @@ def api_runner_next(request: Request, slugs: str = Query(default="")) -> Dict[st
                 SELECT m.*, p.slug AS project_slug, p.name AS project_name
                 FROM milestones m
                 JOIN projects p ON p.id = m.project_id
-                WHERE m.status = 'approved' AND p.slug IN ({placeholders})
+                WHERE m.status = 'approved' AND p.archived = 0 AND p.slug IN ({placeholders})
                 ORDER BY m.updated_at ASC, m.id ASC
                 LIMIT 1
                 """,
@@ -586,7 +613,7 @@ def api_runner_next(request: Request, slugs: str = Query(default="")) -> Dict[st
                 SELECT m.*, p.slug AS project_slug, p.name AS project_name
                 FROM milestones m
                 JOIN projects p ON p.id = m.project_id
-                WHERE m.status = 'approved'
+                WHERE m.status = 'approved' AND p.archived = 0
                 ORDER BY m.updated_at ASC, m.id ASC
                 LIMIT 1
                 """
@@ -694,6 +721,7 @@ def api_runner_messages_pending(
             FROM messages m
             JOIN projects p ON p.id = m.project_id
             WHERE m.id > ?
+              AND p.archived = 0
               {slug_clause}
               AND (
                 (m.author = 'gemini' AND m.kind IN ('chat', 'question'))

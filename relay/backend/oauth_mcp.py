@@ -1175,8 +1175,13 @@ def update_milestone_record(
 MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "list_projects",
-        "description": "List all Relay projects with open/approved/done milestone counts.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "List Relay projects with open/approved/done milestone counts (excludes archived boards by default).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_archived": {"type": "boolean", "default": False, "description": "Include archived project boards."},
+            },
+        },
     },
     {
         "name": "create_project",
@@ -1345,14 +1350,17 @@ def _execute_tool(
             return _tool_error("Insufficient scope: 'relay:read' is required for this tool.")
 
     if name == "list_projects":
+        include_archived = bool(args.get("include_archived", False))
+        where_clause = "" if include_archived else "WHERE p.archived = 0"
         rows = conn.execute(
-            """
+            f"""
             SELECT p.*,
                 (SELECT COUNT(*) FROM milestones m WHERE m.project_id = p.id AND m.status = 'planned') AS planned_count,
                 (SELECT COUNT(*) FROM milestones m WHERE m.project_id = p.id AND m.status = 'approved') AS approved_count,
                 (SELECT COUNT(*) FROM milestones m WHERE m.project_id = p.id AND m.status = 'running') AS running_count,
                 (SELECT COUNT(*) FROM milestones m WHERE m.project_id = p.id AND m.status = 'done') AS done_count
             FROM projects p
+            {where_clause}
             ORDER BY p.updated_at DESC, p.id DESC
             """
         ).fetchall()
@@ -1504,7 +1512,7 @@ def _execute_tool(
                 SELECT m.id, p.slug AS project_slug, p.name AS project_name, m.number, m.title, m.status, m.updated_at
                 FROM milestones m
                 JOIN projects p ON p.id = m.project_id
-                WHERE m.status = 'approved'
+                WHERE m.status = 'approved' AND p.archived = 0
                 ORDER BY m.updated_at ASC, m.id ASC
                 """
             ).fetchall()
@@ -1516,14 +1524,14 @@ def _execute_tool(
                        m.report, m.second_eyes, m.commit_hash, m.updated_at
                 FROM milestones m
                 JOIN projects p ON p.id = m.project_id
-                WHERE m.status IN ('done', 'failed')
+                WHERE m.status IN ('done', 'failed') AND p.archived = 0
                 ORDER BY m.updated_at DESC, m.id DESC
                 LIMIT 10
                 """
             ).fetchall()
             out["recent_results_for_gemini"] = [dict(r) for r in rows]
         proj_rows = conn.execute(
-            "SELECT slug, name, updated_at FROM projects ORDER BY updated_at DESC LIMIT 20"
+            "SELECT slug, name, updated_at FROM projects WHERE archived = 0 ORDER BY updated_at DESC LIMIT 20"
         ).fetchall()
         out["projects"] = [dict(r) for r in proj_rows]
         return _tool_result(out)
@@ -1554,7 +1562,7 @@ def handle_mcp_rpc(
             "result": {
                 "protocolVersion": client_proto or MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "relay-mcp", "version": "0.2.0"},
+                "serverInfo": {"name": "relay-mcp", "version": "0.3.2"},
             },
         }
 

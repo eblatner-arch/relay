@@ -839,4 +839,58 @@ def test_m21_parse_report_fields_bullets():
     assert parsed["commit_hash"] == "abc1234def567"
 
 
+def test_archive_unarchive_and_delete_project(client: TestClient):
+    creds = _get_plaintext_creds()
+    runner_headers = {"Authorization": f"Bearer {creds['runner_token']}"}
+
+    r = client.post("/api/projects", json={"slug": "old-board", "name": "Old Board"})
+    assert r.status_code == 201
+    assert r.json()["archived"] == 0
+
+    ms = client.post(
+        "/api/projects/old-board/milestones",
+        json={"number": "1", "title": "Queued", "plan_markdown": "# P1", "auto_approve": True},
+    ).json()
+    client.post("/api/projects/old-board/messages", json={"author": "gemini", "body": "Hello?"})
+
+    # Archive board
+    p = client.patch("/api/projects/old-board", json={"archived": True})
+    assert p.status_code == 200
+    assert p.json()["archived"] == 1
+
+    # REST include_archived filtering
+    assert client.get("/api/projects?include_archived=false").json() == []
+    assert len(client.get("/api/projects?include_archived=true").json()) == 1
+
+    # Runner skips archived boards
+    assert client.get("/api/runner/next?slugs=old-board", headers=runner_headers).json()["job"] is None
+    assert client.get("/api/runner/messages/pending?after_id=0&slugs=old-board", headers=runner_headers).json()["item"] is None
+
+    # MCP list_projects excludes archived by default, includes when requested
+    mcp_res = client.post(
+        "/mcp",
+        headers=runner_headers,
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_projects", "arguments": {}}},
+    )
+    assert json.loads(mcp_res.json()["result"]["content"][0]["text"]) == []
+    mcp_all = client.post(
+        "/mcp",
+        headers=runner_headers,
+        json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_projects", "arguments": {"include_archived": True}}},
+    )
+    assert len(json.loads(mcp_all.json()["result"]["content"][0]["text"])) == 1
+
+    # Unarchive restores visibility
+    u = client.patch("/api/projects/old-board", json={"archived": False})
+    assert u.status_code == 200
+    assert u.json()["archived"] == 0
+    assert client.get("/api/runner/messages/pending?after_id=0&slugs=old-board", headers=runner_headers).json()["item"] is not None
+    assert client.get("/api/runner/next?slugs=old-board", headers=runner_headers).json()["job"]["milestone_id"] == ms["id"]
+
+    # Delete removes board
+    assert client.delete("/api/projects/old-board").status_code == 200
+    assert client.get("/api/projects").json() == []
+
+
+
 

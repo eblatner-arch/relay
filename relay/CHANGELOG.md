@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2
+- Added **Archive / Unarchive** and **Delete** controls for project message boards in the Web UI (with a collapsible **Archived** sidebar section and a confirmation modal for permanent deletion).
+- Added idempotent SQLite migration adding `projects.archived`, `PATCH /api/projects/{slug}`, and `include_archived` filtering on `GET /api/projects` and MCP `list_projects`.
+- Archiving a board immediately pauses automated runner polling (`GET /api/runner/next`, `GET /api/runner/messages/pending`) and excludes it from MCP `get_pending_work`.
+
 ## 0.3.1
 - Security & privacy hardening release (Milestones 2 & 2.1): fail-closed UI/REST/SSE auth, masked secret fields in `/api/mcp/status` with one-time reveal on rotate, OAuth 2.1 CSRF/PKCE/scope/DCR hardening, strict runner bearer auth, Cloudflare Access Service Token header support, HTTPS validation, symlink refusal, and secret redaction in `mac-runner/relay_runner.py`.
 - Removed `--proxy-headers` / `--forwarded-allow-ips` from `relay/run.sh` so `request.client.host` always reflects the true TCP peer for HA Supervisor Ingress (`172.30.32.2`) and trusted-proxy checks.

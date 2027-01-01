@@ -131,34 +131,58 @@
     }
   }
 
-  function renderProjects() {
-    const list = $("project-list");
-    list.innerHTML = "";
-    for (const p of state.projects) {
-      const btn = document.createElement("button");
-      btn.className = `project-item${p.slug === state.activeSlug ? " active" : ""}`;
-      const badges = [];
+  function _buildProjectButton(p) {
+    const btn = document.createElement("button");
+    const isArchived = Boolean(p.archived);
+    btn.className = `project-item${p.slug === state.activeSlug ? " active" : ""}${isArchived ? " archived" : ""}`;
+    const badges = [];
+    if (!isArchived) {
       if (p.running_count > 0) badges.push(`<span class="badge-dot running">${p.running_count} run</span>`);
       if (p.approved_count > 0) badges.push(`<span class="badge-dot approved">${p.approved_count} go</span>`);
       if (p.planned_count > 0) badges.push(`<span class="badge-dot planned">${p.planned_count}</span>`);
-      btn.innerHTML = `<span class="project-item-name">${escHtml(p.name)}</span><span class="project-badges">${badges.join("")}</span>`;
-      btn.addEventListener("click", () => {
-        selectProject(p.slug);
-        $("sidebar").classList.remove("open");
-      });
-      list.appendChild(btn);
     }
+    btn.innerHTML = `<span class="project-item-name">${escHtml(p.name)}</span><span class="project-badges">${badges.join("")}</span>`;
+    btn.addEventListener("click", () => {
+      selectProject(p.slug);
+      $("sidebar").classList.remove("open");
+    });
+    return btn;
+  }
+
+  function renderProjects() {
+    const list = $("project-list");
+    const archivedList = $("archived-project-list");
+    const archivedSection = $("archived-section");
+    list.innerHTML = "";
+    archivedList.innerHTML = "";
+
+    const activeProjects = state.projects.filter((p) => !p.archived);
+    const archivedProjects = state.projects.filter((p) => Boolean(p.archived));
+
+    for (const p of activeProjects) list.appendChild(_buildProjectButton(p));
+    for (const p of archivedProjects) archivedList.appendChild(_buildProjectButton(p));
+
+    $("archived-count").textContent = String(archivedProjects.length);
+    archivedSection.classList.toggle("hidden", archivedProjects.length === 0);
 
     const active = state.projects.find((p) => p.slug === state.activeSlug);
+    if (active && Boolean(active.archived)) {
+      archivedSection.open = true;
+    }
+
     $("empty-state").classList.toggle("hidden", Boolean(active));
+    $("project-actions").classList.toggle("hidden", !active);
     if (active) {
       $("project-title").textContent = active.name;
       $("project-desc").textContent = active.description || `#${active.slug}`;
+      $("project-archived-badge").classList.toggle("hidden", !active.archived);
+      $("btn-archive-project").textContent = active.archived ? "Unarchive" : "Archive";
       const waiting = (active.planned_count || 0) + (active.approved_count || 0) + (active.running_count || 0);
       $("tab-badge-milestones").textContent = waiting > 0 ? String(waiting) : "";
     } else {
       $("project-title").textContent = "Relay";
       $("project-desc").textContent = "";
+      $("project-archived-badge").classList.add("hidden");
       $("tab-badge-milestones").textContent = "";
     }
   }
@@ -166,12 +190,15 @@
   async function loadProjects() {
     try {
       state.projects = await api("projects");
-      if (!state.activeSlug && state.projects.length > 0) {
+      const activeProjects = state.projects.filter((p) => !p.archived);
+      if (!state.activeSlug && activeProjects.length > 0) {
         const remembered = localStorage.getItem("relay-active-slug");
         const found = state.projects.find((p) => p.slug === remembered);
-        state.activeSlug = found ? found.slug : state.projects[0].slug;
+        state.activeSlug = found ? found.slug : activeProjects[0].slug;
+      } else if (!state.activeSlug && state.projects.length > 0) {
+        state.activeSlug = state.projects[0].slug;
       } else if (state.activeSlug && !state.projects.some((p) => p.slug === state.activeSlug)) {
-        state.activeSlug = state.projects[0]?.slug || null;
+        state.activeSlug = activeProjects[0]?.slug || state.projects[0]?.slug || null;
       }
       renderProjects();
       switchTab(state.activeTab);
@@ -399,6 +426,50 @@
     const openProjectModal = () => $("modal-project").showModal();
     $("btn-new-project").addEventListener("click", openProjectModal);
     $("btn-empty-new-project").addEventListener("click", openProjectModal);
+
+    $("btn-archive-project").addEventListener("click", async () => {
+      const active = state.projects.find((p) => p.slug === state.activeSlug);
+      if (!active) return;
+      const nextArchived = !active.archived;
+      try {
+        await api(`projects/${encodeURIComponent(active.slug)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ archived: nextArchived }),
+        });
+        if (nextArchived) {
+          const fallback = state.projects.find((p) => !p.archived && p.slug !== active.slug);
+          state.activeSlug = fallback ? fallback.slug : active.slug;
+          localStorage.setItem("relay-active-slug", state.activeSlug || "");
+        }
+        await loadProjects();
+        showToast(nextArchived ? `Archived ${active.name}` : `Unarchived ${active.name}`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("btn-delete-project").addEventListener("click", () => {
+      const active = state.projects.find((p) => p.slug === state.activeSlug);
+      if (!active) return;
+      $("delete-project-name").textContent = active.name;
+      $("modal-delete-project").showModal();
+    });
+
+    $("form-delete-project").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const active = state.projects.find((p) => p.slug === state.activeSlug);
+      if (!active) return;
+      try {
+        await api(`projects/${encodeURIComponent(active.slug)}`, { method: "DELETE" });
+        $("modal-delete-project").close();
+        state.activeSlug = null;
+        localStorage.removeItem("relay-active-slug");
+        await loadProjects();
+        showToast(`Deleted ${active.name}`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
 
     $("form-project").addEventListener("submit", async (e) => {
       e.preventDefault();

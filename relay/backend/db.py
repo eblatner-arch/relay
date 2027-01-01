@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS projects (
     slug TEXT UNIQUE NOT NULL,
     name TEXT NOT NULL,
     description TEXT DEFAULT '',
+    archived INTEGER NOT NULL DEFAULT 0,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
@@ -92,3 +93,6 @@ CREATE INDEX IF NOT EXISTS idx_documents_project_id ON documents(project_id);
 def init_db() -> None:
     with get_db() as conn:
         conn.executescript(SCHEMA_SQL)
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
+        if "archived" not in cols:
+            conn.execute("ALTER TABLE projects ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
