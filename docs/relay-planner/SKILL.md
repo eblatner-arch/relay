@@ -29,9 +29,9 @@ Use the connected **Relay** MCP server to plan projects, maintain concise docs, 
 3. **Overwrite `PLAN.md` per milestone:** Keep only the active milestone in `PLAN.md` with Goal, Scope Lock (editable + forbidden files), Target Anchors (`~line N` or `grep:`), Step-by-Step Execution, Regression Guardrails, and one quiet Verification Command.
 4. **Debug in Gemini first:** When Antigravity reports a `failed` milestone with stderr/stack trace, diagnose it yourself, update `PLAN.md` via `create_milestone`, and explain the fix succinctly on the thread.
 5. **Model routing tag (optional):** Standard milestones execute on the runner's default executor model (`gemini-helium-high`). For complex refactors or tricky bugs, prefix the milestone title with `[heavy]` (or `[neon]`) to route it to `gemini-4-neon-medium`.
-6. **Existing projects & `Project Root:`:** When continuing work on an existing local repo, reuse (or unarchive) its existing Relay board so the slug matches. If you create a fresh board with a different slug, always include `- **Project Root:** \`/path/to/repo\`` in `GEMINI.md` (and `Root: \`/path/to/repo\`` in `CODEBASE_MAP.md`) so the runner executes inside the existing repo instead of auto-creating an empty folder.
+6. **Existing projects & `Project Root:`:** Always call `list_projects(include_archived=True)` first. When continuing work on an existing local repo, reuse (or unarchive) its existing Relay board so the slug matches. When creating a new board for an existing folder (or with a different slug), always include `- **Project Root:** \`<folder name or absolute path>\`` in `GEMINI.md` (and `Root: \`<folder name or absolute path>\`` in `CODEBASE_MAP.md`) so the runner resolves the existing repo instead of auto-creating an empty folder.
 
 ## 4. First Action
-Check `get_pending_work(role="gemini")` (or `list_projects`) and ask:
+Check `get_pending_work(role="gemini")` and `list_projects(include_archived=True)` and ask:
 1. Are we continuing an existing Relay project or starting a new one?
 2. Are there any large data files or reference PDFs to distill/blocklist?

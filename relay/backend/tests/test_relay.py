@@ -1063,6 +1063,47 @@ def test_runner_doc_project_root_and_empty_report_guard(tmp_path: Path, monkeypa
     assert posted[0]["payload"]["status"] == "failed"
     assert "empty report" in posted[0]["payload"]["report"].lower()
 
+    # 5. Relative folder-name-only Project Root resolves across search_roots
+    study_root = tmp_path / "united"
+    study_root.mkdir()
+    study_dir = study_root / "Study Guide"
+    study_dir.mkdir()
+    cfg_multi = {**cfg, "search_roots": [str(ws), str(study_root)]}
+
+    assert (
+        runner._resolve_project_dir(
+            cfg_multi,
+            "fb-check",
+            "FB Check",
+            docs={"GEMINI.md": "- **Project Root:** `FileBackup`\n"},
+        )
+        == existing.resolve()
+    )
+    assert (
+        runner._resolve_project_dir(
+            cfg_multi,
+            "quiz-polish",
+            "Quiz Polish",
+            docs={"CODEBASE_MAP.md": "Root: `Study Guide`\n"},
+        )
+        == study_dir.resolve()
+    )
+    assert (
+        runner._resolve_project_dir(
+            cfg_multi,
+            "missing-rel",
+            "Missing Rel",
+            docs={"GEMINI.md": "- **Project Root:** `DoesNotExist`\n"},
+        )
+        is None
+    )
+    assert not (ws / "missing-rel").exists()
+
+    # 6. Title prefix and unique hyphen-prefix match existing repo even without docs
+    assert runner._resolve_project_dir(cfg_multi, "custom-slug", "FileBackup — Folder Permissions") == existing.resolve()
+    assert runner._resolve_project_dir(cfg_multi, "file-backup-tcc", "Permissions Thread") == existing.resolve()
+    assert not (ws / "file-backup-tcc").exists()
+
 
 def test_runner_usage_and_quota_formatting():
     import importlib.util

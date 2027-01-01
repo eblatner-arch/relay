@@ -284,7 +284,8 @@ def sync_docs_to_repo(repo_dir: Path, docs: Dict[str, str]) -> None:
 
 
 _SLUG_SAFE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
-_DOC_ROOT_RE = re.compile(r"(?im)^[\s\-*#]*(?:project\s+)?root[\s*:`\"']+([~/][^\r\n`\"'<>]+)")
+_DOC_ROOT_RE = re.compile(r"(?im)^[\s\-*#]*(?:project\s+)?root[\s*]*:[\s*`\"']*([^\r\n`\"'<>]+)")
+_TITLE_PREFIX_SPLIT_RE = re.compile(r"\s*(?:[—–:(]|\s-\s)\s*")
 
 
 def _norm_name(value: str) -> str:
@@ -301,7 +302,13 @@ def _extract_doc_project_root(docs: Optional[Dict[str, str]]) -> Optional[str]:
         match = _DOC_ROOT_RE.search(content)
         if match:
             raw = match.group(1).strip().rstrip("`\"',.;) ")
-            if raw:
+            if not raw:
+                continue
+            if raw.startswith(("/", "~")):
+                return raw
+            if ".." in raw or "/" in raw or "\\" in raw:
+                continue
+            if _norm_name(raw):
                 return raw
     return None
 
@@ -326,6 +333,36 @@ def _is_within_allowed_roots(candidate: Path, cfg: Dict[str, Any]) -> bool:
     return False
 
 
+def _find_matching_subdirs(
+    cfg: Dict[str, Any], target_norms: set[str], include_workspace: bool = False
+) -> List[Path]:
+    roots: List[str] = list(cfg.get("search_roots") or [])
+    if include_workspace:
+        ws = str(cfg.get("workspace_root") or "").strip()
+        if ws and ws not in roots:
+            roots.append(ws)
+    matches: List[Path] = []
+    seen: set[Path] = set()
+    for root_raw in roots:
+        if not root_raw:
+            continue
+        root = Path(str(root_raw)).expanduser()
+        if not root.is_dir():
+            continue
+        try:
+            for child in sorted(root.iterdir()):
+                if child.is_symlink() or not child.is_dir() or child.name.startswith("."):
+                    continue
+                if _norm_name(child.name) in target_norms:
+                    resolved = child.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        matches.append(resolved)
+        except OSError:
+            continue
+    return matches
+
+
 def _resolve_project_dir(
     cfg: Dict[str, Any],
     slug: str,
@@ -336,8 +373,8 @@ def _resolve_project_dir(
     """
     Resolve a local project directory for `slug`:
     1. Explicit mapping in `cfg["projects"]` (auto-created if missing and `allow_create` + `auto_create_projects`).
-    2. Explicit `Project Root:` / `Root:` path declared in `GEMINI.md` or `CODEBASE_MAP.md` (must exist within allowed roots).
-    3. Case/punctuation-insensitive match against direct subdirectories in `cfg["search_roots"]` (non-symlinks).
+    2. Explicit `Project Root:` / `Root:` path or folder name declared in `GEMINI.md` or `CODEBASE_MAP.md`.
+    3. Case/punctuation-insensitive match (including title prefix or unique hyphen-prefix of `slug`) against `cfg["search_roots"]`.
     4. Auto-created directory `<workspace_root>/<slug>` when `allow_create` and `auto_create_projects` are enabled.
     """
     auto_create = bool(cfg.get("auto_create_projects", False))
@@ -354,12 +391,23 @@ def _resolve_project_dir(
 
     doc_root = _extract_doc_project_root(docs)
     if doc_root:
-        candidate = Path(doc_root).expanduser()
-        if _is_within_allowed_roots(candidate, cfg):
-            return candidate.resolve()
+        if doc_root.startswith(("/", "~")):
+            candidate = Path(doc_root).expanduser()
+            if _is_within_allowed_roots(candidate, cfg):
+                return candidate.resolve()
+            print(
+                f"[relay-runner] Doc declared Project Root '{doc_root}' for '{slug}', "
+                "but it does not exist or is outside allowed roots; refusing to auto-create.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+        matches = _find_matching_subdirs(cfg, {_norm_name(doc_root)}, include_workspace=True)
+        if matches:
+            return matches[0]
         print(
-            f"[relay-runner] Doc declared Project Root '{doc_root}' for '{slug}', "
-            "but it does not exist or is outside allowed roots; refusing to auto-create.",
+            f"[relay-runner] Doc declared Project Root folder '{doc_root}' for '{slug}', "
+            "but no matching directory was found in search_roots; refusing to auto-create.",
             file=sys.stderr,
             flush=True,
         )
@@ -370,22 +418,27 @@ def _resolve_project_dir(
         pn = _norm_name(project_name)
         if pn:
             target_norms.add(pn)
+        prefix = _TITLE_PREFIX_SPLIT_RE.split(project_name.strip(), maxsplit=1)[0]
+        prefix_norm = _norm_name(prefix)
+        if prefix_norm:
+            target_norms.add(prefix_norm)
     target_norms.discard("")
 
-    for root_raw in cfg.get("search_roots") or []:
-        if not root_raw:
+    exact_matches = _find_matching_subdirs(cfg, target_norms, include_workspace=False)
+    if exact_matches:
+        return exact_matches[0]
+
+    # Unique hyphen-prefix fallback (e.g. `file-backup-tcc` -> `file-backup` -> `FileBackup`)
+    parts = [p for p in (slug or "").strip().lower().split("-") if p]
+    for i in range(len(parts) - 1, 1, -1):
+        prefix_norm = _norm_name("-".join(parts[:i]))
+        if not prefix_norm:
             continue
-        root = Path(str(root_raw)).expanduser()
-        if not root.is_dir():
-            continue
-        try:
-            for child in sorted(root.iterdir()):
-                if child.is_symlink() or not child.is_dir() or child.name.startswith("."):
-                    continue
-                if _norm_name(child.name) in target_norms:
-                    return child.resolve()
-        except OSError:
-            continue
+        prefix_matches = _find_matching_subdirs(cfg, {prefix_norm}, include_workspace=False)
+        if len(prefix_matches) == 1:
+            return prefix_matches[0]
+        if len(prefix_matches) > 1:
+            break
 
     workspace_raw = str(cfg.get("workspace_root") or "").strip()
     if allow_create and auto_create and workspace_raw:
