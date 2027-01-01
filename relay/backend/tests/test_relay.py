@@ -1120,6 +1120,86 @@ def test_runner_should_auto_reply_filter():
     assert runner._should_auto_reply({"author": "user", "body": "@agy status"}) is True
 
 
+def test_runner_user_chat_commands_permission_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import importlib.util
+    import subprocess
+
+    spec = importlib.util.spec_from_file_location("relay_runner", Path("mac-runner/relay_runner.py"))
+    runner = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(runner)
+
+    repo = tmp_path / "MyApp"
+    repo.mkdir()
+    captured_cmds: list[list[str]] = []
+
+    def fake_run(cmd, cwd=None, capture_output=True, text=True, timeout=None):
+        captured_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"response": "ok", "duration_seconds": 0.5}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    monkeypatch.setattr(runner, "_fetch_quota_summary", lambda agy_bin: "")
+    monkeypatch.setattr(runner, "http_json", lambda *args, **kwargs: {"ok": True})
+
+    base_cfg = {
+        "relay_url": "https://relay.example.com",
+        "runner_token": "relay_run_testtoken",
+        "workspace_root": str(tmp_path),
+        "search_roots": [str(tmp_path)],
+        "agy_path": "/bin/echo",
+    }
+
+    # 1. user + allow_user_chat_commands=True -> flag IS passed
+    runner.handle_pending_message(
+        {**base_cfg, "allow_user_chat_commands": True},
+        {
+            "message_id": 1,
+            "project_slug": "my-app",
+            "project_name": "MyApp",
+            "author": "user",
+            "body": "@agy push to git",
+            "recent_messages": [{"author": "user", "body": "@agy push to git"}],
+        },
+        max_auto_turns=5,
+    )
+    assert "--dangerously-skip-permissions" in captured_cmds[-1]
+
+    # 2. gemini + allow_user_chat_commands=True -> flag is NEVER passed
+    runner.handle_pending_message(
+        {**base_cfg, "allow_user_chat_commands": True},
+        {
+            "message_id": 2,
+            "project_slug": "my-app",
+            "project_name": "MyApp",
+            "author": "gemini",
+            "body": "@agy run git push?",
+            "recent_messages": [{"author": "gemini", "body": "@agy run git push?"}],
+        },
+        max_auto_turns=5,
+    )
+    assert "--dangerously-skip-permissions" not in captured_cmds[-1]
+
+    # 3. user + allow_user_chat_commands=False -> flag is NOT passed
+    runner.handle_pending_message(
+        {**base_cfg, "allow_user_chat_commands": False},
+        {
+            "message_id": 3,
+            "project_slug": "my-app",
+            "project_name": "MyApp",
+            "author": "user",
+            "body": "@agy push to git",
+            "recent_messages": [{"author": "user", "body": "@agy push to git"}],
+        },
+        max_auto_turns=5,
+    )
+    assert "--dangerously-skip-permissions" not in captured_cmds[-1]
+
+
 def test_runner_usage_and_quota_formatting():
     import importlib.util
 

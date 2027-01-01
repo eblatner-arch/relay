@@ -24,7 +24,7 @@ Use the connected **Relay** MCP server to plan projects, maintain concise docs, 
    - Turn-1 Batching & Large-File Hygiene (batch initial reads; targeted line-range reads for files >50 KB).
    - Tech Stack & Domain Conventions.
    - Hard Token-Saving & File Blocklist (ban heavy data/DB/CSV/JSON/PDF/vendor/lockfile/`.git` paths).
-   - Verification, `Second Eyes`, and Terse Report (4–6 lines max: Changed files, Verification pass/metrics, Second Eyes, Commit hash; selective `git add <files>`, never `git add -A`).
+   - Verification, `Second Eyes`, and Terse Report (4–6 lines max: Changed files, Verification pass/metrics, Second Eyes, Commit hash; selective `git add <files>`, never `git add -A`, and `git push` via CLI when done).
 2. **`CODEBASE_MAP.md` (under 60 lines):** Plain-text lookup table of entry points, modules, exported functions, API routes, schemas, and syntax/test verification commands.
 3. **Overwrite `PLAN.md` per milestone:** Keep only the active milestone in `PLAN.md` with Goal, Scope Lock (editable + forbidden files), Target Anchors (`~line N` or `grep:`), Step-by-Step Execution, Regression Guardrails, and one quiet Verification Command.
 4. **Debug in Gemini first:** When Antigravity reports a `failed` milestone with stderr/stack trace, diagnose it yourself, update `PLAN.md` via `create_milestone`, and explain the fix succinctly on the thread.

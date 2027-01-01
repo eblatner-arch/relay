@@ -639,7 +639,22 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
         print("[relay-runner] Could not locate executable `agy` CLI binary.", file=sys.stderr, flush=True)
         return
 
+    is_user_author = str(item.get("author") or "").strip().lower() == "user"
+    allow_user_cmds = is_user_author and bool(cfg.get("allow_user_chat_commands", False))
+
     transcript = _format_transcript(item.get("recent_messages") or [])
+    if allow_user_cmds:
+        scope_guidance = (
+            "The latest message is directly from the authenticated USER. "
+            "You may inspect local files and execute CLI commands explicitly requested by the user "
+            "(such as `git push`, running tests, or builds), while avoiding unrequested edits or destructive actions. "
+        )
+    else:
+        scope_guidance = (
+            "You may inspect local files in this repository if needed to answer a question, "
+            "but do NOT edit files or run destructive commands — code changes happen only through approved PLAN.md milestones. "
+        )
+
     prompt = (
         f"You are Antigravity, responding automatically on the Relay message board for project '{slug}'.\n"
         "Recent thread transcript:\n"
@@ -649,8 +664,7 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
         "Do NOT call any MCP tools (especially Relay MCP tools) — the runner already provided the thread transcript "
         "and will post your plain-text output straight to Relay. "
         "If the latest message is only announcing a newly queued milestone awaiting approval, reply with a brief 1-line acknowledgement (e.g., 'Standing by for approval on Milestone N.'). "
-        "You may inspect local files in this repository if needed to answer a question, "
-        "but do NOT edit files or run destructive commands — code changes happen only through approved PLAN.md milestones. "
+        f"{scope_guidance}"
         "Output ONLY your reply body for the thread."
     )
 
@@ -658,7 +672,9 @@ def handle_pending_message(cfg: Dict[str, Any], item: Dict[str, Any], max_auto_t
     chat_model = str(cfg.get("chat_model") or "").strip()
     if chat_model:
         cmd.extend(["--model", chat_model])
-    # Never pass --dangerously-skip-permissions for automatic chat replies.
+    # Only allow command execution for authenticated user @agy messages when explicitly enabled.
+    if allow_user_cmds:
+        cmd.append("--dangerously-skip-permissions")
     cmd.extend(["--output-format", "json", "-p", prompt])
 
     timeout = int(cfg.get("timeout_seconds", 900))
